@@ -373,3 +373,32 @@ def test_cross_sell_is_not_a_recommended_or_regular_item(con):
     assert cand["sku_id"] not in t.s.recommended
     t.s.cart[t.s.recommended[0]] = 5
     assert t._cross_sell_candidate()["sku_id"] == cand["sku_id"]      # stable through the call
+
+
+# ---------------- call pack (loaded before dialling) ----------------
+def test_call_pack_loaded_at_start_but_shared_only_after_verify(con):
+    t = SalesTools(con, CallSession())
+    started = t.start_call("R004")
+    assert len(t.s.pack["catalogue"]) == 20 and len(t.s.pack["purchase_history"]) == 10
+    assert "catalogue" not in started and "purchase_history" not in started       # nothing before verify
+    t.heard("hello?")
+    refused = t.verify_identity(True)                       # bare greeting: CS15 gate holds
+    assert not refused["ok"] and "catalogue" not in refused
+    assert "catalogue" not in t.verify_identity(False)      # wrong person: nothing shared
+    t2 = tools_for(con, "R004")
+    r = t2.s.events and t2.verify_identity(True)
+    assert len(r["catalogue"]) == 20 and len(r["purchase_history"]) == 10
+    p = next(c for c in r["catalogue"] if c["sku_id"] == "P001")
+    stock = t2._stock("P001")["Available_Stock_Units"]
+    assert p["price_inr"] == t2._product("P001")["Distributor_Billing_Price_INR"] and p["stock_units"] == stock
+
+
+def test_declined_cross_sell_returns_the_read_back(con):
+    t = tools_for(con, _livon_retailer(con))
+    t.s.cart["P001"] = 2
+    cand = t._cross_sell_candidate()
+    t.s.agent_said += f"{cand['product']} {cand['pack_size']} bhi rakhenge?\n"
+    r = t.mark_cross_sell_offered(False)
+    assert r["order_summary"]["lines"][0]["sku_id"] == "P001" and t.stage() == "READ_BACK"
+    t.heard("haan confirm karo")
+    assert t.confirm_order(True)["ok"]                      # no separate get_order_summary needed

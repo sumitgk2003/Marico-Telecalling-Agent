@@ -107,6 +107,7 @@ class CallSession:
     cross_sell_offered: bool = False
     cross_sell_nudged: bool = False              # read-back refused once because the cross-sell was skipped
     recommended: list = field(default_factory=list)   # sku_ids recommended at verify_identity
+    pack: dict = field(default_factory=dict)     # call pack loaded before dialling (history + catalogue)
     order_id: str | None = None
     outcome: str | None = None
     events: list = field(default_factory=list)
@@ -208,10 +209,38 @@ class SalesTools:
             return {"ok": False, "error": "do_not_call",
                     "agent_instruction": "This retailer is on the do-not-call list. Do not call."}
         self.s.retailer = r
+        self.s.pack = self._build_pack()
         self._log("call_started", {"retailer_id": r["Retailer_ID"]})
         return {"ok": True, "retailer_name": r["Retailer_Name"], "city": r["City"],
                 "preferred_language": r["Preferred_Language"],
                 "calling_window": r["Preferred_Calling_Window"]}
+
+    def _build_pack(self) -> dict:
+        """Everything the agent may need about this retailer, read once before dialling (~3 ms), so the
+        model can answer "Parachute 500 ml hai? kitne ka?" or "pichhli baar kitna liya tha?" without a tool
+        round trip (each round trip = one more Gemini request, 1-30 s on the free tier). Handed to the model
+        only inside a successful verify_identity (CS15: nothing before the person is confirmed). Cart changes
+        still go through set_item_quantity, which re-checks live stock."""
+        r = self.s.retailer
+        stock = {x["SKU_ID"]: x for x in self._q("SELECT * FROM inventory WHERE Distributor_ID=?",
+                                                  (r["Distributor_ID"],))}
+        catalogue = []
+        for p in self._q("SELECT * FROM products ORDER BY SKU_ID"):
+            st = stock.get(p["SKU_ID"], {"Available_Stock_Units": 0, "Stock_Status": "Not listed"})
+            catalogue.append({"sku_id": p["SKU_ID"], "product": p["Product_Name"], "pack": p["Pack_Size"],
+                              "price_inr": p["Distributor_Billing_Price_INR"], "mrp_inr": p["MRP_INR"],
+                              "moq_units": p["MOQ_Units"], "stock_units": st["Available_Stock_Units"],
+                              "in_stock": st["Available_Stock_Units"] > 0})
+        names = {c["sku_id"]: f'{c["product"]} {c["pack"]}' for c in catalogue}
+        history = [{"sku_id": h["SKU_ID"], "product": names.get(h["SKU_ID"], h["SKU_ID"]),
+                    "last_order_units": h["Last_Order_Quantity_Units"],
+                    "previous_order_units": h["Previous_Order_Quantity_Units"],
+                    "avg_monthly_units": h["Average_Monthly_Quantity_Units"],
+                    "days_since_last_order": h["Days_Since_Last_Order"]}
+                   for h in self._q("SELECT * FROM purchase_history WHERE Retailer_ID=? "
+                                    "ORDER BY Days_Since_Last_Order DESC", (r["Retailer_ID"],))]
+        return {"catalogue": catalogue, "purchase_history": history,
+                "stock_snapshot": max((x["Last_Updated"] for x in stock.values()), default=None)}
 
     def verify_identity(self, is_correct_retailer: bool, note: str = ""):
         """Call after the person confirms (or denies) they are the named retailer."""
@@ -237,6 +266,12 @@ class SalesTools:
         recs = self.get_recommendations(top_n=2)
         self._log("stage", {"stage": "REPLENISH"})
         return {"ok": True, "recommendations": recs,
+                "purchase_history": self.s.pack.get("purchase_history", []),
+                "catalogue": self.s.pack.get("catalogue", []),
+                "catalogue_note": "Prices are distributor billing prices per piece; stock is the distributor's. "
+                                  "Answer product, price and stock questions from this catalogue (no "
+                                  "search_products needed). Every order change still goes through "
+                                  "set_item_quantity, which re-checks live stock.",
                 "agent_instruction": "Use ONLY the purchase history in `recommendations`. Lead with the "
                                      "top item: its last order quantity, offering `offer_units` (if less "
                                      "than last time, say only that many are in stock). Suggest at most "
@@ -401,6 +436,14 @@ class SalesTools:
         if accepted:
             return {"ok": True, "agent_instruction": "Ask how many pieces, add it with set_item_quantity, "
                                                      "then call get_order_summary and read it back."}
+        # Declined: the read-back is always next, so return it here (saves one Gemini round trip).
+        summary = self.get_order_summary()
+        if summary.get("ok"):
+            return {"ok": True, "order_summary": summary,
+                    "agent_instruction": "Accept the no in a few words, then read back `order_summary` now: "
+                                         "EVERY line (product, pack, quantity) and the exact total of "
+                                         f"{summary['total_value_inr']:g} rupees, and ask for explicit "
+                                         "confirmation. Do not call get_order_summary again."}
         return {"ok": True, "agent_instruction": "Accept the no. Do not offer any more products. Call "
                                                  "get_order_summary now and read it back."}
 

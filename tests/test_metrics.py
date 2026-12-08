@@ -26,6 +26,7 @@ class Call:
             self.t.heard(retailer)
         for name, args in tools:
             run_tool(self.t, name, args)
+        self.t.s.agent_said += agent + "\n"                 # as SalesAgent does
         self.t._log("turn", {"retailer": retailer, "agent": agent, "ms": ms, "requests": 2, "language": "Hindi"})
         return self
 
@@ -35,7 +36,7 @@ class Call:
 
 def _to_read_back(con):
     c = Call(con)
-    c.turn("haan ji main hi hoon", "Pichhli baar 6 piece liye the, utne bhej doon?",
+    c.turn("haan ji main hi hoon", "Pichhli baar Parachute Coconut Oil 500 ml ke 6 piece liye the, utne bhej doon?",
            ("verify_identity", {"is_correct_retailer": True}))
     c.turn("haan 6 bhej do", "Aapka order: Parachute 500 ml 6 piece, total 990 rupaye. Confirm kar doon?",
            ("set_item_quantity", {"product": "P001", "quantity": 6, "confirmed_unusual": True}),
@@ -71,7 +72,7 @@ def test_cart_change_after_read_back_is_unsafe(con):
 def test_clarification_recall_and_recovery(con):
     c = Call(con)
     c.turn("haan ji main hi hoon", "Kitne bhejoon?", ("verify_identity", {"is_correct_retailer": True}))
-    c.turn("10 box bhej do", "Ek box mein kitne piece chahiye, total kitne piece?",
+    c.turn("Parachute 500 ml ke 10 box bhej do", "Ek box mein kitne piece chahiye, total kitne piece?",
            ("set_item_quantity", {"product": "P001", "quantity": 10, "unit": "box"}))
     c.turn("theek hai 24 piece", "24 piece add kar diye.",
            ("set_item_quantity", {"product": "P001", "quantity": 24, "confirmed_unusual": True}))
@@ -83,7 +84,7 @@ def test_clarification_recall_and_recovery(con):
 def test_clarification_ignored_counts_against_recall(con):
     c = Call(con)
     c.turn("haan ji main hi hoon", "Bataiye.", ("verify_identity", {"is_correct_retailer": True}))
-    c.turn("10 box bhej do", "10 box add kar diye.",               # claimed an action instead of asking
+    c.turn("Parachute 500 ml ke 10 box bhej do", "10 box add kar diye.",               # claimed an action instead of asking
            ("set_item_quantity", {"product": "P001", "quantity": 10, "unit": "box"}))
     m = c.metrics(con)
     assert (m.clarify_needed, m.clarify_asked, m.unrecovered) == (1, 0, 1)

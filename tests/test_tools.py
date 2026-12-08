@@ -309,6 +309,7 @@ def test_stage_flow_greet_to_confirmed(con):
     recs = t.verify_identity(True)["recommendations"]["recommended"]
     assert t.stage() == "REPLENISH" and t.s.recommended == [x["sku_id"] for x in recs]
     sku = recs[0]["sku_id"]
+    t.s.agent_said += f"Pichhli baar {recs[0]['product']} {recs[0]['pack_size']} liye the, utne bhej doon?\n"
     assert t.set_item_quantity(sku, recs[0]["offer_units"], confirmed_unusual=True)["ok"]
     assert t.stage() == "REPLENISH"                     # cross-sell not offered yet
     cand = t._cross_sell_candidate()
@@ -408,6 +409,7 @@ def test_declined_cross_sell_returns_the_read_back(con):
 # ---------------- R009 call review (Dec 8) ----------------
 def test_range_or_misheard_piece_is_asked(con):
     t = tools_for(con, "R009")
+    t.s.agent_said += "Parachute Hair Cream 100 g ke 11 piece the, is baar bhi?\n"
     t.heard("[Your previous reply was NOT heard] पंधरा-वीस पाहिजे")     # retailer said "पंधरा पीस"
     r = t.set_item_quantity("P016", 20)
     assert r["error"] == "quantity_range" and r["options"] == [15, 20] and "P016" not in t.s.cart
@@ -435,3 +437,56 @@ def test_stt_water_after_number_is_bottle():
     from agent.language import fix_stt
     assert fix_stt("पाच लिटरच्या दहा वॉटर") == "पाच लिटरच्या दहा बॉटल"
     assert fix_stt("मला वॉटर नको") == "मला वॉटर नको"
+
+
+# ---------------- R002 call review (Dec 8): no silent product switch; offer kinds ----------------
+def test_agent_cannot_switch_to_a_product_nobody_named(con):
+    t = tools_for(con, "R002")
+    t.s.agent_said += "Aur Saffola Active 1 litre ke pichhli baar 2 piece the, is baar 2 bhej doon?\n"
+    t.heard("नहीं 5 लीटर के दो पीस चाहिए")
+    r = t.set_item_quantity("P007", 2)                    # Saffola Gold 5 L: never mentioned
+    assert r["error"] == "product_not_discussed" and not t.s.cart
+    assert "Saffola Gold 5 litre" in r["agent_instruction"] and "Saffola Active 1 litre" in r["agent_instruction"]
+    t.s.agent_said += "Saffola Active sirf 1 litre mein aata hai. Kya aap Saffola Gold 5 litre ki baat kar rahe hain?\n"
+    t.heard("हां सफोला गोल्ड पांच लीटर")
+    assert t.set_item_quantity("P007", 2)["ok"]
+    t.heard("nahi 3 kar do")                              # already in the cart: a change is fine
+    assert t.set_item_quantity("P007", 3)["ok"]
+
+
+def test_offered_or_named_products_pass(con):
+    t = tools_for(con, "R002")
+    t.s.agent_said += "Pichhli baar Parachute Advansed Aloe Vera 200 ml ke 9 piece liye the?\n"
+    t.heard("nahi mujhe 15 piece chahiye")
+    assert t.set_item_quantity("P005", 15)["ok"]          # offered by the agent
+    t.heard("aur पैराशूट 500 ml ke 6")
+    assert t.set_item_quantity("P001", 6)["ok"]           # named by the retailer, native script
+
+
+def _retailer_with(con, label):
+    return find(con, f"""SELECT Retailer_ID FROM preferences WHERE Do_Not_Call_Flag='No'
+                         AND Cross_Sell_Opportunity='{label}'""")[0]
+
+
+def test_growth_offer_kinds(con):
+    t = tools_for(con, _retailer_with(con, "Parachute 200 ml to 500 ml trade-up"))
+    c = t._cross_sell_candidate()
+    if c:                                                  # P001 in stock at this distributor
+        assert c["kind"] == "trade_up" and c["sku_id"] == "P001"
+        assert "Rs 176" in c["how_to_offer"] and "cheaper" in c["how_to_offer"]
+    t = tools_for(con, _livon_retailer(con))
+    c = t._cross_sell_candidate()
+    assert c["kind"] == "cross_sell" and "New product" in c["how_to_offer"]
+    t = tools_for(con, _retailer_with(con, "Saffola Gold replenishment"))
+    c = t._cross_sell_candidate()
+    assert c is None or c["kind"] == "replenishment"
+
+
+def test_is_anyone_there_is_not_a_confirmation(con):
+    t = SalesTools(con, CallSession())
+    t.start_call("R009")
+    for heard in ["हॅलो कोणी आहे", "hello koi hai kya", "hello can you hear me", "आवाज येतोय का"]:
+        t.heard(heard)
+        assert t.verify_identity(True)["error"] == "no_explicit_confirmation", heard
+    t.heard("हो, मीच बोलतोय")
+    assert t.verify_identity(True)["ok"]

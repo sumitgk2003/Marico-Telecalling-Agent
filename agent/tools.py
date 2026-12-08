@@ -69,10 +69,13 @@ NON_CONFIRMING = {
     "hello", "helo", "hallo", "hi", "hey", "namaste", "namaskar", "namaskaram", "namskar", "vanakkam",
     "ji", "sir", "madam", "boliye", "bolo", "bola", "boliyega", "haan?", "kaun", "kon", "who", "is", "this",
     "speaking", "yes?", "ha?", "ram", "jai", "shri", "krishna", "salaam", "adaab", "good", "morning",
-    "afternoon", "evening",
+    "afternoon", "evening", "anyone", "anybody", "there", "can", "you", "hear", "me", "koi", "hai", "kya",
+    "awaaz", "aa", "rahi",
     # Devanagari (Hindi, Marathi)
     "नमस्ते", "नमस्कार", "हेलो", "हॅलो", "हलो", "हाय", "जी", "बोलिए", "बोलो", "बोला", "बोलिये", "कौन", "कोण",
     "सर", "राम", "जय", "श्री",
+    # "is anyone there?" (R009, Dec 8: "हॅलो कोणी आहे" passed as a confirmation)
+    "कोणी", "आहे", "आहेत", "आहात", "का", "कोई", "है", "हैं", "क्या", "आवाज", "येतोय", "आ", "रहा", "रही",
     # Gujarati, Bengali/Assamese, Odia, Tamil, Telugu, Kannada, Malayalam greetings
     "નમસ્તે", "નમસ્કાર", "હેલો", "બોલો", "નમસ্কার", "নমস্কার", "নমস্কাৰ", "হ্যালো", "হেলো", "বলুন", "কোন",
     "ନମସ୍କାର", "ହେଲୋ", "କୁହନ୍ତୁ", "வணக்கம்", "ஹலோ", "சொல்லுங்க", "யாரு", "నమస్కారం", "నమస్తే", "హలో",
@@ -101,6 +104,7 @@ class CallSession:
     turn_cart_size: int = 0                      # cart lines when the retailer's current turn began
     cancel_asked: bool = False                   # cancel_order asked "cancel the whole order?" once
     turns: int = 0                               # retailer utterances so far
+    retailer_said: list = field(default_factory=list)   # every retailer utterance, in order
     cancelled_at_turn: int = -1                  # retailer turn in which the order was cancelled
     cancel_reason: str = ""
     escalated: bool = False                      # set by the app each turn; checked by verify_identity
@@ -149,6 +153,7 @@ class SalesTools:
         self.s.last_retailer_text = text
         self.s.turn_cart_size = len(self.s.cart)
         self.s.turns += 1
+        self.s.retailer_said.append(text)
 
     def _usual_units(self, sku: str) -> tuple[int, int]:
         """(usual units for this SKU, threshold above which a quantity must be confirmed)."""
@@ -389,6 +394,23 @@ class SalesTools:
                                      "many are in stock). Offer the cross-sell only once, after the main "
                                      "order."}
 
+    def _discussed(self, sku: str) -> bool:
+        """Was this product actually talked about just now? In the cart, or named in the retailer's last two
+        utterances or the agent's last two lines (any script, via the §7.4 matcher). R002, Dec 8: offered
+        Saffola Active 1 L, retailer said "नहीं 5 लीटर के दो पीस", agent silently ordered Saffola Gold 5 L."""
+        if sku in self.s.cart:
+            return True
+        p = self._product(sku)
+        lines = self.s.retailer_said[-2:] + [l for l in self.s.agent_said.strip().split("\n") if l][-2:]
+        words = set(re.findall(r"[a-z0-9]+", p["Product_Name"].lower()))
+        rows = self._q("SELECT * FROM products")
+        for line in lines:
+            if words <= set(re.findall(r"[a-z0-9]+", line.lower())):
+                return True
+            if sku in match_products(line, rows).skus:
+                return True
+        return False
+
     def _agent_mentioned(self, product: str) -> bool:
         said = self.s.agent_said.lower()
         return all(w in said for w in product.lower().split())
@@ -407,10 +429,38 @@ class SalesTools:
             st = self._stock(sku)
             if st["Available_Stock_Units"] > 0:
                 p = self._product(sku)
-                return {"reason": label, "sku_id": sku, "product": p["Product_Name"],
+                cand = {"reason": label, "sku_id": sku, "product": p["Product_Name"],
                         "pack_size": p["Pack_Size"], "price_inr": p["Distributor_Billing_Price_INR"],
-                        "available_units": st["Available_Stock_Units"]}
+                        "available_units": st["Available_Stock_Units"], "new_for_retailer": sku not in bought}
+                return {**cand, **self._growth_pitch(label, cand, bought)}
         return None
+
+    def _growth_pitch(self, label: str, cand: dict, bought: set) -> dict:
+        """The data's 'Cross_Sell_Opportunity' holds three different offers; each is pitched its own way.
+        Numbers in the pitch come from here, never from the model."""
+        name = f"{cand['product']} {cand['pack_size']}"
+        if "trade-up" in label.lower():
+            small = next((self._product(s) for s in ("P002", "P004", "P005") if s in bought), self._product("P002"))
+            big_ml = _pack_volume(cand["pack_size"])[1] * 1000
+            small_ml = _pack_volume(small["Pack_Size"])[1] * 1000
+            same_oil = round(big_ml / small_ml * small["Distributor_Billing_Price_INR"])
+            saving = same_oil - cand["price_inr"]
+            if saving > 0:
+                return {"kind": "trade_up", "how_to_offer":
+                        f"Trade-up, not a new product: they buy {small['Product_Name']} {small['Pack_Size']} at "
+                        f"Rs {small['Distributor_Billing_Price_INR']}. The same oil in {name} costs Rs "
+                        f"{cand['price_inr']} instead of Rs {same_oil} for {big_ml / small_ml:g} small bottles: "
+                        f"Rs {saving} ({round(100 * saving / same_oil)}%) cheaper. Say that in one sentence and "
+                        f"ask if they want to try some {cand['pack_size']} bottles."}
+            return {"kind": "trade_up", "how_to_offer": f"Suggest the bigger pack, {name}, in one sentence."}
+        if "replenishment" in label.lower():
+            return {"kind": "replenishment", "how_to_offer":
+                    f"Restock reminder: ask in one sentence whether to add {name} (Rs {cand['price_inr']}) so they "
+                    f"don't run out" + ("." if not cand["new_for_retailer"] else "; they have not ordered it "
+                                                                                 "recently.")}
+        return {"kind": "cross_sell", "how_to_offer":
+                f"New product for this shop: offer {name} (Rs {cand['price_inr']}) once, in one sentence, as "
+                f"something new to try. Do not claim demand or margins."}
 
     def mark_cross_sell_offered(self, accepted: bool):
         """One cross-sell per call, and only the candidate from get_recommendations."""
@@ -512,6 +562,18 @@ class SalesTools:
         if err:
             return err
         sku = p["SKU_ID"]
+        if self.s.retailer_said and not self._discussed(sku):
+            self._log("product_check", {"sku_id": sku, "heard": self.s.last_retailer_text})
+            packs = [f"{x['Product_Name']} {x['Pack_Size']}" for x in self._q(
+                "SELECT * FROM products WHERE Brand=? ORDER BY SKU_ID", (p["Brand"],))]
+            return {"ok": False, "error": "product_not_discussed", "sku_id": sku,
+                    "agent_instruction": f"Nothing was added. Nobody named {p['Product_Name']} {p['Pack_Size']} "
+                                         f"(the retailer said: \"{self.s.last_retailer_text}\"). Never switch to "
+                                         f"another product on your own. If they asked for a size the product "
+                                         f"you were discussing does not come in, say which packs it does come in "
+                                         f"and ask which product they mean (e.g. 'Kya aap {p['Product_Name']} "
+                                         f"{p['Pack_Size']} ki baat kar rahe hain?'). {p['Brand']} packs: "
+                                         + "; ".join(packs) + "."}
         for a, b in spoken_ranges(self.s.last_retailer_text):
             if quantity in (a, b):
                 # "पंधरा-वीस" (15-20): a range, or Chrome writing "पंधरा पीस" (15 pieces) as "पंधरा वीस"

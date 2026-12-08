@@ -97,7 +97,7 @@ def test_box_error_reaches_model(tools):  # CS07
          fc("set_item_quantity", product="P002", quantity=10, unit="boxes")],
         "Ek box mein kitne piece chahiye?",
     ])
-    agent.send("10 box bhej do")
+    agent.send("Parachute 200 ml ke 10 box bhej do")
     assert log[-1][1]["error"] == "box_conversion_unknown" and not tools.s.cart
     resp = chat.sent[1][-1].parts[-1].function_response.response
     assert "agent_instruction" in resp

@@ -61,7 +61,9 @@ price or stock questions use the catalogue from `verify_identity`; `search_produ
 product is not in it or the name is unclear.
 5. After the main order, if the recommendations gave a cross_sell item, offer it once in one \
 sentence and call `mark_cross_sell_offered`. If cross_sell is null, skip this step. When they \
-decline, its result already contains the order summary: read that back straight away.
+decline, its result already contains the order summary: read that back straight away. Use its \
+`kind` and `how_to_offer`: a cross_sell is a new product, a trade_up is the bigger pack of what they \
+buy (say the saving from how_to_offer, no other numbers), a replenishment is a restock reminder.
    When the retailer says that's all ("bas", "itna hi", "that's it", "confirm kar do"), stop \
 suggesting products and go straight to the read-back. Never make claims about demand, \
 margins or popularity.

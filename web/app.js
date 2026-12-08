@@ -158,9 +158,13 @@ function stopMic() {
 const LANG_CODE = { Hindi: "hi-IN", English: "en-IN", Marathi: "mr-IN", Tamil: "ta-IN", Telugu: "te-IN", Gujarati: "gu-IN",
   Kannada: "kn-IN", Malayalam: "ml-IN", Bengali: "bn-IN", Odia: "or-IN", Assamese: "as-IN" };
 const UTTERANCE_GAP_MS = 700;      // silence after a final result before the utterance is sent
+// Chrome sometimes never finalises the last words: they stayed grey ("listening…") and were lost when the
+// recogniser restarted or the retailer spoke again (user, Dec 8). Unchanged interim text is sent after this.
+const INTERIM_STALL_MS = 1500;
 const ECHO_TAIL_MS = 400;          // room echo / late recogniser results after the agent stops
 const stt = { rec: null, on: false, running: false, paused: false, quietSince: 0, guard: null,
-  finals: "", timer: null, interimEl: null };
+  finals: "", timer: null, interimEl: null,
+  interim: "", interimIdx: [], results: null, flushed: {} };   // flushed: result index -> text already sent
 
 function interimBubble(text) {
   const t = $("transcript");
@@ -174,6 +178,14 @@ function interimBubble(text) {
   t.scrollTop = t.scrollHeight;
 }
 function clearInterim() { if (stt.interimEl) stt.interimEl.remove(); stt.interimEl = null; }
+
+function flushInterim() {              // Chrome stalled before finalising: send what it heard so far
+  if (!stt.interim) return sendUtterance();
+  for (const i of stt.interimIdx) if (stt.results && stt.results[i]) stt.flushed[i] = stt.results[i][0].transcript;
+  stt.finals += " " + stt.interim;
+  stt.interim = ""; stt.interimIdx = [];
+  sendUtterance();
+}
 
 function sendUtterance() {
   clearTimeout(stt.timer);
@@ -195,11 +207,20 @@ function startStt() {
   rec.onresult = (e) => {
     if (stt.paused) return;
     let interim = "";
+    const idx = [];
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const r = e.results[i];
-      if (r.isFinal) stt.finals += " " + r[0].transcript;
-      else interim += r[0].transcript;
+      let txt = r[0].transcript;
+      if (stt.flushed[i] !== undefined) {       // already sent while it was stuck: only new words count
+        const sent = stt.flushed[i];
+        txt = txt.startsWith(sent) ? txt.slice(sent.length) : "";
+        if (r.isFinal) stt.flushed[i] = r[0].transcript;
+        if (!txt.trim()) continue;
+      }
+      if (r.isFinal) stt.finals += " " + txt;
+      else { interim += txt; idx.push(i); }
     }
+    stt.interim = interim.trim(); stt.interimIdx = idx; stt.results = e.results;
     const heard = (stt.finals + " " + interim).trim();
     if (heard && agentSpeaking() && headphones()) {             // barge-in: retailer talks over the agent
       stopPlayback();
@@ -208,6 +229,7 @@ function startStt() {
     if (heard) interimBubble(heard);
     clearTimeout(stt.timer);
     if (stt.finals.trim() && !interim.trim()) stt.timer = setTimeout(sendUtterance, UTTERANCE_GAP_MS);
+    else if (interim.trim()) stt.timer = setTimeout(flushInterim, INTERIM_STALL_MS);
   };
   rec.onerror = (e) => {
     if (e.error === "no-speech" || e.error === "aborted") return;
@@ -215,7 +237,12 @@ function startStt() {
     else if (e.error === "not-allowed") { banner("bad", "Microphone permission denied."); stt.on = false; }
     else banner("warn", "Speech recognition: " + e.error);
   };
-  rec.onend = () => { stt.running = false; resumeStt(); };      // Chrome also stops by itself now and then
+  rec.onend = () => {                   // Chrome also stops by itself now and then
+    stt.running = false;
+    if (!stt.paused && (stt.finals.trim() || stt.interim)) flushInterim();   // don't lose unfinalised words
+    stt.flushed = {}; stt.results = null; stt.interim = ""; stt.interimIdx = [];   // new session, new indexes
+    resumeStt();
+  };
   rec.onstart = () => { stt.running = true; };
   stt.rec = rec; stt.on = true; stt.paused = false;
   rec.start();
@@ -227,7 +254,7 @@ function startStt() {
       stt.quietSince = 0;
       if (!stt.paused) {
         stt.paused = true;
-        clearTimeout(stt.timer); stt.finals = ""; clearInterim();
+        clearTimeout(stt.timer); stt.finals = ""; stt.interim = ""; stt.interimIdx = []; clearInterim();
         try { stt.rec.abort(); } catch {}
         $("status").textContent = "Priya is speaking… (mic paused)";
       }

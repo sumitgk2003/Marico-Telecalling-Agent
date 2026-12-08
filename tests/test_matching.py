@@ -70,6 +70,8 @@ def test_set_item_by_native_name(tmp_path):
     t.start_call("R002")
     t.heard("haan ji main hi hoon")
     t.verify_identity(True)
+    t.heard("पैराशूट 500 ml के 6 पीस")
     assert t.set_item_quantity("पैराशूट 500 ml", 6)["ok"] and t.s.cart == {"P001": 6}
+    t.heard("Saffola Gold 2 litre ke 3")
     r = t.set_item_quantity("Saffola Gold 2 litre", 3)
     assert r["error"] == "ambiguous_product" and "No 2 litre pack" in r["agent_instruction"]

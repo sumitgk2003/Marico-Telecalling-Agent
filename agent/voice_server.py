@@ -33,6 +33,7 @@ from google import genai
 from google.genai import types
 
 from .data import ROOT, build_db, connect
+from .fallback_lines import MAX_LLM_FAILURES, fallback_line
 from .fillers import FillerBank, FillerPolicy, run_with_filler, topic_for
 from .llm_agent import (DEFAULT_MODEL, QUOTA_STATS, SalesAgent, function_declarations, is_daily_quota_error,
                         run_tool)
@@ -463,6 +464,13 @@ class LiveTTS:
                 await cm.__aexit__(None, None, None)
 
 
+def quota_message(e) -> str:
+    m = re.search(r"retry in ([\dhm.]+)", str(e))
+    return (f"Gemini free-tier daily limit reached for {DEFAULT_MODEL} (500 requests/day). "
+            f"{'Resets in about ' + m.group(1).split('.')[0] + '. ' if m else ''}"
+            "Options: wait for the reset, or enable billing on the API key.")
+
+
 async def synth_line(text: str) -> bytes:
     """Whole line as PCM via a one-off LiveTTS session (for cached filler audio)."""
     chunks: list[bytes] = []
@@ -525,6 +533,26 @@ async def run_hybrid(call: Call):
             await call.ws.send_bytes(pcm)
         call.tools._log("filler", {"text": text, "topic": topic, "still": still, "cached_audio": pcm is not None})
 
+    llm = {"fails": 0}
+
+    async def model_down(fn, e) -> str:
+        """Gemini failed after its retries: say a fixed line and keep the call (§ reliability)."""
+        llm["fails"] += 1
+        lang = agent.current_language
+        call.tools._log("llm_failure", {"error": f"{type(e).__name__}: {str(e)[:200]}", "count": llm["fails"]})
+        await call.emit(type="status", text=f"(Gemini unavailable: {type(e).__name__}; fixed line used)")
+        if fn == agent.open:
+            line = fallback_line(lang, "greet", shop=call.tools.s.retailer["Retailer_Name"])
+            agent.inject_opening(line)
+            return line
+        if is_daily_quota_error(e) or llm["fails"] >= MAX_LLM_FAILURES:
+            if is_daily_quota_error(e):
+                await call.emit(type="error", text=quota_message(e))
+            call.tools.escalate_to_human("llm_unavailable")
+            agent.ended = True
+            return fallback_line(lang, "bye")
+        return fallback_line(lang, "repeat")
+
     async def respond(fn, *args):
         t0, q0 = time.monotonic(), dict(QUOTA_STATS)
         await call.emit(type="agent_state", state="thinking")
@@ -534,10 +562,16 @@ async def run_hybrid(call: Call):
             said = args[0] if args else ""
             await run_with_filler(work, (lambda: play_filler(said)) if filler_policy.allowed() else None,
                                   (lambda: play_filler(said, still=True)) if filler_policy.still_allowed() else None)
-        reply = await work
+        try:
+            reply = await work
+            llm["fails"] = 0
+        except Exception as e:
+            log.warning("agent turn failed: %r", e)
+            reply = await model_down(fn, e)
         llm_ms = int((time.monotonic() - t0) * 1000)
         quota_wait_ms = int((QUOTA_STATS["wait_s"] - q0["wait_s"]) * 1000)
         requests = QUOTA_STATS["requests"] - q0["requests"]
+        read_back = any(r.get("ok") and (n == "get_order_summary" or "order_summary" in r) for n, a, r in events)
         for n, a, r in events:
             await call.after_tool(n, a, r)
         events.clear()
@@ -568,6 +602,9 @@ async def run_hybrid(call: Call):
         except asyncio.CancelledError:
             if not speaking["interrupted"]:      # the call itself is being cancelled
                 raise
+            if read_back:                        # §7.2: a cut-off read-back can't be confirmed
+                call.tools.s.readback_interrupted = True
+                call.tools._log("readback_interrupted", {"line": reply})
         except Exception as e:                  # voice failed: browser reads the text with its own voice
             log.warning("tts failed: %r", e)
             await call.emit(type="tts_failed", text=reply)
@@ -629,10 +666,7 @@ async def ws_call(ws: WebSocket, retailer_id: str, mode: str = "hybrid"):
         reason = f"error: {type(e).__name__}"
         tools.escalate_to_human(f"system_error: {type(e).__name__}")
         if is_daily_quota_error(e):
-            m = re.search(r"retry in ([\dhm.]+)", str(e))
-            text = (f"Gemini free-tier daily limit reached for {DEFAULT_MODEL} (500 requests/day). "
-                    f"{'Resets in about ' + m.group(1).split('.')[0] + '. ' if m else ''}"
-                    "Options: wait for the reset, or enable billing on the API key.")
+            text = quota_message(e)
         else:
             text = f"{type(e).__name__}: {str(e)[:300]}"
         await call.emit(type="error", text=text)

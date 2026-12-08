@@ -209,3 +209,74 @@ def test_language_switch_note_carries_call_state(tools):
     tools.s.cart["P001"] = 1
     agent.send("आई वांट 10 पीसेस")
     assert "Call stage: " in notes() and "not been read back" in notes()
+
+
+def test_false_added_claim_is_not_spoken(tools):
+    """R009, Dec 8: tool refused Saffola Gold 5 L, agent said it was added anyway."""
+    agent, models, _ = agent_with(tools, [
+        [fc("verify_identity", is_correct_retailer=True)],
+        "Pichhli baar Saffola Active 1 litre ke 5 piece liye the, utne bhej doon?",
+        [fc("set_item_quantity", product="P007", quantity=2)],          # product_not_discussed
+        "Saffola Gold 5 litre चे 2 पीस ॲड केले आहेत.",                     # false: not spoken
+        "Saffola Active फक्त 1 litre मध्ये येतं. तुम्हाला Saffola Gold 5 litre हवं आहे का?",
+    ])
+    agent.send("हो, मीच बोलतोय")
+    reply = agent.send("नाही, पाच लिटरचे दोन पॅकेट पाहिजे")
+    assert "ॲड केले" not in reply and "Saffola Gold 5 litre हवं" in reply and not tools.s.cart
+    assert "ॲड केले" not in tools.s.agent_said
+    ev = [e for e in tools.s.events if e["type"] == "false_claim"][0]
+    assert ev["kind"] == "cart" and "product_not_discussed" in ev["last_error"]
+    assert "System check" in models.sent[-1][-1].parts[0].text
+
+
+def test_true_added_claim_passes(tools):
+    agent, models, _ = agent_with(tools, [
+        [fc("verify_identity", is_correct_retailer=True)],
+        "Parachute Coconut Oil 500 ml ke 6 piece bhej doon?",
+        [fc("set_item_quantity", product="P001", quantity=6)],
+        "6 piece add kar diye.",
+    ])
+    agent.send("haan main hi hoon")
+    assert agent.send("haan 6 bhej do") == "6 piece add kar diye."
+    assert not [e for e in tools.s.events if e["type"] == "false_claim"]
+
+
+def _fail():
+    from google.genai import errors
+    raise errors.ClientError(400, {"error": {"code": 400, "message": "simulated failure", "status": "X"}})
+
+
+def test_failed_turn_rolls_back_history(tools):
+    agent, models, _ = agent_with(tools, [
+        [fc("verify_identity", is_correct_retailer=True)],
+        "Parachute Coconut Oil 500 ml ke 6 piece bhej doon?",
+        [fc("set_item_quantity", product="P001", quantity=6)],
+        _fail,                                            # Gemini dies after the tool call
+        [fc("set_item_quantity", product="P001", quantity=6)],   # retried turn: the model calls it again
+        "Ji, 6 piece add kar diye.",
+    ])
+    agent.send("haan main hi hoon")
+    before = list(agent.history)
+    with pytest.raises(Exception):
+        agent.send("haan 6 bhej do")
+    assert agent.history == before                        # no dangling function call in history
+    assert tools.s.cart == {"P001": 6}                    # tool effect kept (SET is idempotent)
+    assert agent.send("haan 6 bhej do") == "Ji, 6 piece add kar diye."
+
+
+def test_injected_opening_becomes_history(tools):
+    from agent.fallback_lines import fallback_line
+    agent, models, _ = agent_with(tools, ["Bataiye, kya bhejoon?"])
+    line = fallback_line("Hindi", "greet", shop="Modern Kirana Store")
+    agent.inject_opening(line)
+    assert "Modern Kirana Store" in line and agent.history[1].parts[0].text == line
+    agent.send("haan bolo")
+    assert models.sent[0][1].parts[0].text == line          # the model sees what was said
+
+
+def test_fallback_lines_cover_every_language():
+    from agent.fallback_lines import FALLBACK
+    from agent.prompts import SCRIPTS
+    assert set(SCRIPTS) <= set(FALLBACK)
+    for lang, lines in FALLBACK.items():
+        assert set(lines) == {"greet", "repeat", "bye"} and "{shop}" in lines["greet"], lang

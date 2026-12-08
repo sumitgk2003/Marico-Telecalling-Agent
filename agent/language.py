@@ -141,3 +141,37 @@ def fix_stt(text: str) -> str:
     return re.sub(r"(\d+|[^\s]+)(\s+)(वॉटर|वाटर|water|वॉटर्स)(?=\s|$|[,.?!])",
                   lambda m: f"{m.group(1)}{m.group(2)}{'bottle' if m.group(3) == 'water' else 'बॉटल'}"
                   if _num(m.group(1).lower()) or m.group(1) in ("एक", "दो", "ek", "do") else m.group(0), text)
+
+
+# ---------------------------------------------------------------- confirmation (§7.2)
+# A clear yes to "shall I place the order?" in the languages we support. Backchannels alone are not.
+YES_WORDS = {"haan", "han", "haa", "ha", "yes", "yeah", "yep", "ok", "okay", "theek", "thik", "confirm", "kar",
+             "karo", "kardo", "done", "sure", "chalega", "bilkul", "pakka", "place", "bhej", "bhejo", "send",
+             "correct", "sahi", "पाठवा", "पाठव", "भेज", "भेजो", "बरोबर", "सही", "प्लेस", "कंफर्म", "करून",
+             "कीजिए", "दीजिए", "कर दीजिए", "हां", "हाँ", "हा", "हो",
+             "होय", "ओके", "ठीक", "कन्फर्म", "करो", "कर", "करा", "चलेगा", "बिल्कुल", "पक्का", "હા", "હં", "হ্যাঁ",
+             "হয়", "ହଁ", "ஆமா", "ஆமாம்", "சரி", "అవును", "సరే", "ಹೌದು", "ಸರಿ", "അതെ", "ശരി"}
+BACKCHANNEL_ONLY = {"hmm", "hm", "mm", "mmm", "hmmm", "achha", "accha", "acha", "aha", "uh", "huh", "हम्म",
+                    "हम", "अच्छा", "हूं", "हुं", "उम्म"}
+NO_WORDS = {"nahi", "nahin", "no", "mat", "ruko", "wait", "नहीं", "नही", "नाही", "नको", "ना", "ruk"}
+
+
+def is_clear_yes(text: str) -> bool:
+    words = re.findall(r"[^\s,.!?।]+", (text or "").lower())
+    if not words or set(words) <= BACKCHANNEL_ONLY or set(words) & NO_WORDS:
+        return False
+    return bool(set(words) & YES_WORDS)
+
+
+def confirms_number(text: str, n: int) -> bool:
+    """Retailer's answer to "pachaas, yaani 50?": a clear yes, or the number said again. "hmm" or "nahi" is not
+    (Dec 8 replay: "nahi aur kuch nahi" then "hmm" put 12 instead of the usual 3 into the cart)."""
+    toks = re.findall(r"[^\s,.!?।\-–/]+", (text or "").lower())
+    return is_clear_yes(text) or any(_num(t) == n for t in toks)
+
+
+def is_backchannel(text: str) -> bool:
+    """"hmm", "haan haan", "achha": listening noises, not an answer (≤ 2 words, all backchannel/yes-ish)."""
+    words = re.findall(r"[^\s,.!?।]+", (text or "").lower())
+    listening = BACKCHANNEL_ONLY | {"haan", "han", "ha", "हां", "हाँ", "हा", "हो", "ji", "जी", "ok", "ओके"}
+    return 0 < len(words) <= 2 and all(w in listening for w in words)

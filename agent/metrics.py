@@ -31,33 +31,18 @@ from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
 from .data import connect
+from .language import is_clear_yes  # noqa: F401  (shared with confirm_order, §7.2)
 
 # Tool errors whose instruction is "ask the retailer" (a clarification was needed).
 CLARIFY_ERRORS = {"box_conversion_unknown", "ambiguous_product", "ambiguous_pack", "unusual_quantity",
                   "exceeds_stock", "out_of_stock", "product_not_found", "callback_time_unclear",
                   "no_explicit_confirmation", "confirm_cancel", "below_moq", "unknown_unit", "unit_mismatch",
                   "non_integer_units", "cross_sell_not_offered", "callback_not_offered", "quantity_range",
-                  "recommendation_pending"}
+                  "recommendation_pending", "no_clear_confirmation", "readback_interrupted",
+                  "unusual_not_confirmed"}
 # Successful tool calls that move the order forward (end of a recovery).
 PROGRESS_TOOLS = {"set_item_quantity", "confirm_order", "cancel_order", "schedule_callback", "end_call",
                   "get_order_summary", "mark_cross_sell_offered"}
-
-# A clear yes to "shall I place the order?" in the languages we support. Backchannels alone are not.
-YES_WORDS = {"haan", "han", "haa", "ha", "yes", "yeah", "yep", "ok", "okay", "theek", "thik", "confirm", "kar",
-             "karo", "kardo", "done", "sure", "chalega", "bilkul", "pakka", "place", "हां", "हाँ", "हा", "हो",
-             "होय", "ओके", "ठीक", "कन्फर्म", "करो", "कर", "करा", "चलेगा", "बिल्कुल", "पक्का", "હા", "હં", "হ্যাঁ",
-             "হয়", "ହଁ", "ஆமா", "ஆமாம்", "சரி", "అవును", "సరే", "ಹೌದು", "ಸರಿ", "അതെ", "ശരി"}
-BACKCHANNEL_ONLY = {"hmm", "hm", "mm", "mmm", "hmmm", "achha", "accha", "acha", "aha", "uh", "huh", "हम्म",
-                    "हम", "अच्छा", "हूं", "हुं", "उम्म"}
-NO_WORDS = {"nahi", "nahin", "no", "mat", "ruko", "wait", "नहीं", "नही", "नाही", "नको", "ना", "ruk"}
-
-
-def is_clear_yes(text: str) -> bool:
-    words = re.findall(r"[^\s,.!?।]+", (text or "").lower())
-    if not words or set(words) <= BACKCHANNEL_ONLY or set(words) & NO_WORDS:
-        return False
-    return bool(set(words) & YES_WORDS)
-
 
 def is_question(text: str) -> bool:
     t = (text or "").strip()

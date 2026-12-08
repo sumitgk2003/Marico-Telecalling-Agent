@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .data import ROOT, connect
-from .language import spoken_ranges
+from .language import confirms_number, is_clear_yes, spoken_ranges
 from .matching import match_products
 
 ORDERS_DIR = ROOT / "orders"
@@ -112,7 +112,9 @@ class CallSession:
     summary_version_read: int = -1
     cross_sell_offered: bool = False
     cross_sell_nudged: bool = False              # read-back refused once because the cross-sell was skipped
-    recs_nudged: bool = False                    # ... because a recommended item was never mentioned
+    recs_nudged: bool = False
+    summary_turn: int = -1                       # retailer turn in which the last read-back was produced
+    readback_interrupted: bool = False           # the app reports the read-back was cut off (barge-in)                    # ... because a recommended item was never mentioned
     recommended: list = field(default_factory=list)   # sku_ids recommended at verify_identity
     pack: dict = field(default_factory=dict)     # call pack loaded before dialling (history + catalogue)
     order_id: str | None = None
@@ -649,6 +651,14 @@ class SalesTools:
                                          f"words and digits, mentioning the usual (e.g. 'pachaas, yaani 50 "
                                          f"piece? Aap usually {usual} lete hain'). If they confirm, call "
                                          f"set_item_quantity again with confirmed_unusual=true."}
+        if units > limit and confirmed_unusual and self.s.retailer_said \
+                and not confirms_number(self.s.last_retailer_text, units):
+            self._log("confirmation_refused", {"what": "unusual_quantity", "sku_id": sku, "units": units,
+                                               "heard": self.s.last_retailer_text})
+            return {"ok": False, "error": "unusual_not_confirmed", "requested_units": units, "usual_units": usual,
+                    "agent_instruction": f"Nothing was added. The retailer has not clearly confirmed {units} "
+                                         f"(they said: \"{self.s.last_retailer_text}\"). Ask once more, plainly: "
+                                         f"{units} piece, or their usual {usual}?"}
         st = self._stock(sku)
         avail = st["Available_Stock_Units"]
         if avail == 0:
@@ -700,6 +710,7 @@ class SalesTools:
                                          f"(reason: {cand['reason']}). One short sentence. After their answer "
                                          f"call mark_cross_sell_offered, then get_order_summary."}
         self.s.summary_version_read = self.s.cart_version
+        self.s.summary_turn, self.s.readback_interrupted = self.s.turns, False
         self._log("stage", {"stage": "READ_BACK"})
         return {**c, "agent_instruction": f"Read back EVERY line (product, pack, quantity) and the exact "
                                           f"total of {c['total_value_inr']:g} rupees (never 'about' / "
@@ -718,6 +729,23 @@ class SalesTools:
                                          "read it out again, and get confirmation."}
         if not retailer_said_yes:
             return {"ok": False, "error": "not_confirmed"}
+        if self.s.retailer_said:                  # §7.2: a backchannel is not a confirmation
+            ask = ("Ask the confirmation question again, in their language (e.g. 'Kya main yeh order place kar "
+                   "doon?'), and wait for a clear yes. Nothing was placed.")
+            if self.s.readback_interrupted:
+                self._log("confirmation_refused", {"why": "read-back interrupted"})
+                return {"ok": False, "error": "readback_interrupted",
+                        "agent_instruction": "Your read-back was cut off, so they did not hear the whole order. "
+                                             "Call get_order_summary, read it again in full, then ask."}
+            if self.s.turns <= self.s.summary_turn:
+                self._log("confirmation_refused", {"why": "no answer after read-back"})
+                return {"ok": False, "error": "no_clear_confirmation",
+                        "agent_instruction": "They have not answered the read-back yet. " + ask}
+            if not is_clear_yes(self.s.last_retailer_text):
+                self._log("confirmation_refused", {"why": "not a clear yes", "heard": self.s.last_retailer_text})
+                return {"ok": False, "error": "no_clear_confirmation",
+                        "agent_instruction": f"\"{self.s.last_retailer_text}\" is not a clear yes to the order. "
+                                             + ask}
         for sku, q in self.s.cart.items():  # re-validate stock at commit time
             if q > self._stock(sku)["Available_Stock_Units"]:
                 return {"ok": False, "error": "stock_changed", "sku_id": sku}

@@ -53,7 +53,16 @@ def test_safe_order(con):
     assert metrics.summary([m])["irreversible_action_safety"].startswith("1.00")
 
 
-def test_backchannel_confirmation_is_unsafe(con):
+def test_backchannel_confirmation_is_refused_by_the_tool(con):
+    c = _to_read_back(con)
+    c.turn("hmm", "Kya main order place kar doon?", ("confirm_order", {"retailer_said_yes": True}))
+    m = c.metrics(con)
+    assert m.orders == 0 and m.clarify_needed >= 1 and m.clarify_asked == m.clarify_needed   # §7.2: asked again
+
+
+def test_metrics_still_catch_a_backchannel_order(con, monkeypatch):
+    import agent.tools
+    monkeypatch.setattr(agent.tools, "is_clear_yes", lambda text: True)      # e.g. an app without the gate
     c = _to_read_back(con)
     c.turn("hmm", "Order place ho gaya!", ("confirm_order", {"retailer_said_yes": True}))
     m = c.metrics(con)

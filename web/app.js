@@ -161,10 +161,18 @@ const UTTERANCE_GAP_MS = 700;      // silence after a final result before the ut
 // Chrome sometimes never finalises the last words: they stayed grey ("listening…") and were lost when the
 // recogniser restarted or the retailer spoke again (user, Dec 8). Unchanged interim text is sent after this.
 const INTERIM_STALL_MS = 1500;
+// §7.2: listening noises. With headphones they must not cut Priya off, and said while she talks (e.g. "haan
+// haan" during the read-back) they are not an answer, so they are not sent at all.
+const BACKCHANNEL = new Set(["hmm", "hm", "mm", "mmm", "achha", "accha", "acha", "haan", "han", "ha", "ji", "ok",
+  "okay", "हां", "हाँ", "हा", "हो", "जी", "अच्छा", "हम्म", "हम", "ओके", "हूं", "बरं", "हं", "uh", "aha"]);
+const isBackchannel = (text) => {
+  const w = text.toLowerCase().split(/[\s,.!?।]+/).filter(Boolean);
+  return w.length > 0 && w.length <= 2 && w.every((x) => BACKCHANNEL.has(x));
+};
 const ECHO_TAIL_MS = 400;          // room echo / late recogniser results after the agent stops
 const stt = { rec: null, on: false, running: false, paused: false, quietSince: 0, guard: null,
   finals: "", timer: null, interimEl: null,
-  interim: "", interimIdx: [], results: null, flushed: {} };   // flushed: result index -> text already sent
+  interim: "", interimIdx: [], results: null, flushed: {}, duringAgent: false };   // flushed: result index -> text already sent
 
 function interimBubble(text) {
   const t = $("transcript");
@@ -190,9 +198,11 @@ function flushInterim() {              // Chrome stalled before finalising: send
 function sendUtterance() {
   clearTimeout(stt.timer);
   const text = stt.finals.trim();
-  stt.finals = "";
+  const duringAgent = stt.duringAgent;
+  stt.finals = ""; stt.duringAgent = false;
   clearInterim();
   if (!text || !ws || ws.readyState !== 1) return;
+  if (duringAgent && isBackchannel(text)) return;     // "haan haan" while Priya talks: listening, not answering
   ws.send(JSON.stringify({ type: "text", text }));
   lat.lastVoice = performance.now(); lat.waiting = true;
 }
@@ -222,7 +232,8 @@ function startStt() {
     }
     stt.interim = interim.trim(); stt.interimIdx = idx; stt.results = e.results;
     const heard = (stt.finals + " " + interim).trim();
-    if (heard && agentSpeaking() && headphones()) {             // barge-in: retailer talks over the agent
+    if (heard && agentSpeaking()) stt.duringAgent = true;
+    if (heard && agentSpeaking() && headphones() && !isBackchannel(heard)) {   // barge-in: real words only
       stopPlayback();
       if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "barge_in" }));
     }

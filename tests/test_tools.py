@@ -321,6 +321,7 @@ def test_stage_flow_greet_to_confirmed(con):
     assert t.stage() == "CROSS_SELL"                    # changed after read-back: summary stale
     assert t.confirm_order(True)["error"] == "summary_stale"
     t.get_order_summary()
+    t.heard("haan kar do")
     assert t.confirm_order(True)["ok"] and t.stage() == "CONFIRMED"
 
 
@@ -490,3 +491,62 @@ def test_is_anyone_there_is_not_a_confirmation(con):
         assert t.verify_identity(True)["error"] == "no_explicit_confirmation", heard
     t.heard("हो, मीच बोलतोय")
     assert t.verify_identity(True)["ok"]
+
+
+# ---------------- §7.2 a backchannel is not a confirmation ----------------
+def _read_back(con):
+    t = tools_for(con, "R002")
+    t.s.agent_said += "Parachute Coconut Oil 500 ml ke 6 piece bhej doon?\n"
+    t.heard("haan 6 bhej do")
+    t.set_item_quantity("P001", 6)
+    assert t.get_order_summary()["ok"]
+    return t
+
+
+def test_confirm_needs_an_answer_after_the_read_back(con):
+    t = _read_back(con)
+    assert t.confirm_order(True)["error"] == "no_clear_confirmation"       # same turn as the read-back
+    t.heard("haan, kar do")
+    assert t.confirm_order(True)["ok"]
+
+
+@pytest.mark.parametrize("said", ["hmm", "achha", "संपली", "nahi ruko"])
+def test_backchannel_or_unclear_answer_is_refused(con, said):
+    t = _read_back(con)
+    t.heard(said)
+    r = t.confirm_order(True)
+    assert r["error"] == "no_clear_confirmation" and said in r["agent_instruction"] and not t.s.order_id
+
+
+@pytest.mark.parametrize("said", ["हां कर दीजिए ऑर्डर कंफर्म", "हो, करा", "हो पाठवा", "yes confirm", "ठीक आहे"])
+def test_clear_yes_places_the_order(con, said):
+    t = _read_back(con)
+    t.heard(said)
+    assert t.confirm_order(True)["ok"]
+
+
+def test_interrupted_read_back_must_be_read_again(con):
+    t = _read_back(con)
+    t.s.readback_interrupted = True                     # the app saw a barge-in during the read-back
+    t.heard("haan haan")
+    assert t.confirm_order(True)["error"] == "readback_interrupted"
+    t.get_order_summary()
+    t.heard("haan theek hai, kar do")
+    assert t.confirm_order(True)["ok"]
+
+
+def test_unusual_quantity_needs_a_real_yes(con):  # Dec 8 replay: "nahi aur kuch nahi", "hmm" put 12 (usual 3) in
+    t = tools_for(con, "R008")
+    t.heard("saffola gold 1 litre 50 bottle")
+    assert t.set_item_quantity("P006", 50)["error"] == "unusual_quantity"
+    ask = "Saffola Gold 1 litre ke pachaas, yaani 50 bottle? Aap usually kam lete hain."
+    for said in ("hmm", "nahi aur kuch nahi"):
+        t.s.agent_said += "\n" + ask
+        t.heard(said)
+        r = t.set_item_quantity("P006", 50, confirmed_unusual=True)
+        assert r["error"] == "unusual_not_confirmed" and not t.s.cart
+    assert any(e["type"] == "confirmation_refused" for e in t.s.events)
+    for said in ("haan ji", "पन्नास बॉटल", "50 hi bhejo"):
+        t.s.agent_said += "\n" + ask
+        t.heard(said)
+        assert t.set_item_quantity("P006", 50, confirmed_unusual=True)["error"] == "exceeds_stock"  # past the gate

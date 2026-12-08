@@ -258,6 +258,34 @@ def _model_content(resp) -> types.Content:
     return types.Content(role="model", parts=[types.Part(text=resp.text or "...")])
 
 
+# Replies that claim an action. If no tool did it this turn, the reply is not spoken (R009, Dec 8: the tool
+# refused Saffola Gold 5 L, the agent said "Saffola Gold 5 litre चे 2 पीस ॲड केले आहेत", the cart was empty).
+CLAIMS = {
+    "cart": re.compile(
+        r"add kar di|add kar d[iy]|add ho ga|added|jod di|jod d[iy]|daal di|daal d[iy]|update kar di|"
+        r"[ऍॲ]ड केल|अ‍ॅड केल|[ऍऐएॲ]ड कर दि|ऐड हो ग|जोडल|जोड़ दि|डाल दि|टाकल|add केल|[ऍॲ]ड झाल|"
+        r"சேர்த்துட்டேன்|சேர்த்தேன்|యాడ్ చేశా|చేర్చాను|ಸೇರಿಸಿದ್ದೇನೆ|ಆಡ್ ಮಾಡಿದ್ದೀ|ചേർത്തു|ઉમેર્યા|એડ કર્યા|"
+        r"যোগ করেছি|অ্যাড করেছি|ଯୋଗ କଲି|যোগ কৰিলোঁ", re.I),
+    "order": re.compile(
+        r"order (?:place|confirm) ho ga|order (?:has been )?placed|order (?:is )?confirmed|"
+        r"ऑर्डर (?:प्लेस|कन्फर्म|कंफर्म) (?:हो ग|झाल|केल)|नोंदवली गेली|place ho ga|confirm ho ga", re.I),
+    "cancel": re.compile(r"cancel kar di|cancel ho ga|cancelled|canceled|कॅन्सल (?:केल|झाल)|कैंसल (?:कर दि|हो ग)|"
+                         r"रद्द (?:केल|कर दि|झाल|हो ग)", re.I),
+}
+
+
+def claim_problem(reply: str, before: dict, s) -> str | None:
+    """What the reply claims that no tool did this turn, or None. `before`: session facts at turn start."""
+    cancelled = sum(e["type"] == "order_cancelled" for e in s.events)
+    done = {"cart": s.cart_version != before["cart_version"],
+            "order": bool(s.order_id),
+            "cancel": cancelled > before["cancelled"] or (before["cancelled"] > 0)}
+    for kind, rx in CLAIMS.items():
+        if rx.search(reply or "") and not done[kind]:
+            return kind
+    return None
+
+
 class SalesAgent:
     """One phone call: conversation history + the SalesTools session. History is kept here (not in an SDK
     chat object) so a request can be safely re-sent or hedged."""
@@ -285,6 +313,14 @@ class SalesAgent:
     def open(self) -> str:
         """Agent's first line once the retailer picks up."""
         return self.send(CALL_CONNECTED)
+
+    def inject_opening(self, text: str):
+        """Gemini was down at pick-up: a fixed greeting was spoken instead; make it part of the conversation."""
+        self.history = [types.Content(role="user", parts=[types.Part(text=CALL_CONNECTED)]),
+                        types.Content(role="model", parts=[types.Part(text=text)])]
+        self.tools.s.agent_said += text + "\n"
+        self.tools._log("turn", {"retailer": "", "agent": text, "ms": 0, "requests": 0,
+                                 "language": self.current_language, "fallback": True})
 
     def _generate(self, new: types.Content):
         contents = self.history + [new]
@@ -324,7 +360,14 @@ class SalesAgent:
         t0, q0 = time.monotonic(), QUOTA_STATS["requests"]
         if retailer_text != CALL_CONNECTED:
             retailer_text = fix_stt(retailer_text)
-        reply = self._send(retailer_text)
+        history = list(self.history)
+        try:
+            reply = self._send(retailer_text)
+        except Exception:
+            # Gemini failed mid-turn: drop the half-finished turn (a function call without its response
+            # would make every later request fail). Tool effects stay; tools are idempotent (SET quantity).
+            self.history = history
+            raise
         said = "" if retailer_text == CALL_CONNECTED else re.sub(r"\[[^\]]*\]\s*", "", retailer_text).strip()
         self.tools._log("turn", {"retailer": said,
                                  "agent": reply, "ms": int((time.monotonic() - t0) * 1000),
@@ -345,17 +388,34 @@ class SalesAgent:
             parts.append(types.Part(text=f"(Reply in the language of the retailer's last message. This "
                                          f"retailer's language is {lang}; do not switch to Hindi unless "
                                          f"they spoke Hindi.)"))
+        s = self.tools.s
+        before = {"cart_version": s.cart_version, "cancelled": sum(e["type"] == "order_cancelled" for e in s.events)}
+        last_error, corrected = None, False
         resp = self._generate(types.Content(role="user", parts=parts))
         for _ in range(MAX_TOOL_ROUNDS):
             calls = resp.function_calls or []
             if not calls:
                 reply = (resp.text or "").strip()
-                self.tools.s.agent_said += reply + "\n"
+                problem = claim_problem(reply, before, s)
+                if problem and not corrected:
+                    corrected = True
+                    what = {"cart": "an item was added or changed", "order": "the order was placed",
+                            "cancel": "the order was cancelled"}[problem]
+                    self.tools._log("false_claim", {"reply": reply, "kind": problem, "last_error": last_error})
+                    note = (f"(System check, not from the retailer: your reply says {what}, but no tool did that "
+                            f"in this turn" + (f" (last tool error: {last_error})" if last_error else "") +
+                            ". That reply was NOT spoken. Do not claim it. Follow the last tool instruction, or "
+                            "ask the retailer, and write the reply again.)")
+                    resp = self._generate(types.Content(role="user", parts=[types.Part(text=note)]))
+                    continue
+                s.agent_said += reply + "\n"
                 return reply
             parts = []
             for fc in calls:
                 args = dict(fc.args or {})
                 result = run_tool(self.tools, fc.name, args)
+                if not result.get("ok") and result.get("error"):
+                    last_error = f"{fc.name}: {result['error']}"
                 if fc.name == "end_call" and result.get("ok"):
                     self.ended = True
                 self.on_tool(fc.name, args, result)

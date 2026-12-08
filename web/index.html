@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marico AI Telecalling Agent</title>
+<style>
+  :root {
+    --bg: #f5f6f8; --panel: #fff; --ink: #1d2330; --muted: #6b7280; --line: #e4e7ec;
+    --accent: #0b6e4f; --accent-soft: #e6f2ee; --warn: #b45309; --warn-soft: #fef3e2;
+    --bad: #b42318; --bad-soft: #fdecea; --agent: #eef2ff; --retailer: #f1f5f4;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  header { display: flex; align-items: center; gap: 24px; padding: 12px 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0; }
+  nav button { background: none; border: 0; padding: 6px 10px; font: inherit; color: var(--muted); cursor: pointer; border-radius: 6px; }
+  nav button.active { color: var(--ink); background: var(--bg); font-weight: 600; }
+  header .spacer { flex: 1; }
+  main { padding: 16px 20px; }
+  .tab { display: none; } .tab.active { display: block; }
+  .grid { display: grid; grid-template-columns: 280px minmax(360px, 1fr) 380px; gap: 16px; height: calc(100vh - 90px); }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; overflow: auto; }
+  .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; }
+  .col { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  select, input[type=text] { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 6px; font: inherit; background: #fff; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .btn { padding: 9px 14px; border-radius: 6px; border: 1px solid var(--line); background: #fff; font: inherit; cursor: pointer; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .seg { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .seg label { flex: 1; margin: 0; text-align: center; padding: 7px; cursor: pointer; color: var(--ink); font-size: 13px; }
+  .seg input { display: none; }
+  .seg input:checked + span { font-weight: 600; color: var(--accent); }
+  .check { display: flex; gap: 6px; align-items: flex-start; font-size: 12px; color: var(--muted); margin-top: 10px; }
+  .card { margin-top: 14px; padding: 10px; background: var(--bg); border-radius: 8px; font-size: 13px; }
+  .card div { display: flex; justify-content: space-between; gap: 8px; }
+  .card span:first-child { color: var(--muted); }
+  .banner { margin-top: 12px; padding: 10px; border-radius: 8px; font-size: 13px; display: none; }
+  .banner.show { display: block; }
+  .banner.bad { background: var(--bad-soft); color: var(--bad); }
+  .banner.good { background: var(--accent-soft); color: var(--accent); }
+  .banner.warn { background: var(--warn-soft); color: var(--warn); }
+  .status { font-size: 12px; color: var(--muted); margin-top: 10px; min-height: 18px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #c0c4cc; margin-right: 6px; }
+  .dot.live { background: #16a34a; animation: pulse 1.2s infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  #transcript { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; }
+  .msg { max-width: 82%; padding: 8px 11px; border-radius: 10px; white-space: pre-wrap; }
+  .msg .who { display: block; font-size: 11px; color: var(--muted); margin-bottom: 2px; }
+  .msg.agent { background: var(--agent); align-self: flex-start; }
+  .msg.retailer { background: var(--retailer); align-self: flex-end; }
+  .msg.system { align-self: center; background: none; color: var(--muted); font-size: 12px; }
+  .msg.tool { align-self: flex-start; background: none; color: var(--muted); font: 12px ui-monospace, monospace; padding: 0 11px; }
+  .msg.tool.err { color: var(--bad); }
+  .msg.interim { opacity: .55; font-style: italic; }
+  .msg.filler { align-self: flex-start; background: none; color: var(--muted); font-size: 12px; font-style: italic; padding: 0 11px; }
+  .chat-input { display: flex; gap: 8px; margin-top: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tfoot td { font-weight: 600; border-bottom: 0; }
+  .empty { color: var(--muted); font-size: 13px; }
+  pre { margin: 0; font: 11.5px/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; background: var(--bg); padding: 8px; border-radius: 6px; max-height: 260px; overflow: auto; }
+  .ev { font-size: 12.5px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+  .ev b { font-weight: 600; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--bg); color: var(--muted); margin-right: 4px; }
+  .tag.bad { background: var(--bad-soft); color: var(--bad); } .tag.good { background: var(--accent-soft); color: var(--accent); }
+  .tag.warn { background: var(--warn-soft); color: var(--warn); }
+  .wide { max-width: 1200px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Marico AI Telecalling Agent</h1>
+  <nav>
+    <button data-tab="call" class="active">Live call</button>
+    <button data-tab="list">Today's call list</button>
+    <button data-tab="oms">Distributor OMS</button>
+  </nav>
+  <div class="spacer"></div>
+  <button class="btn" id="resetBtn" title="Rebuild the database from the Excel: clears demo orders, events and DNC changes">Reset demo data</button>
+</header>
+
+<main>
+  <section class="tab active" id="tab-call">
+    <div class="grid">
+      <div class="panel">
+        <h2>Call setup</h2>
+        <label for="retailer">Retailer</label>
+        <select id="retailer"></select>
+        <label>Mode</label>
+        <div class="seg">
+          <label title="Chrome speech-to-text → text agent → Gemini voice. Most reliable."><input type="radio" name="mode" value="hybrid" checked><span>Voice</span></label>
+          <label title="Gemini Live native audio end to end (experimental)"><input type="radio" name="mode" value="voice"><span>Live</span></label>
+          <label><input type="radio" name="mode" value="text"><span>Text</span></label>
+        </div>
+        <label for="sttLang">Speech recognition language</label>
+        <select id="sttLang">
+          <option value="hi-IN">Hindi / Hinglish (hi-IN)</option>
+          <option value="en-IN">English (en-IN)</option>
+          <option value="mr-IN">Marathi (mr-IN)</option>
+          <option value="ta-IN">Tamil (ta-IN)</option>
+          <option value="te-IN">Telugu (te-IN)</option>
+          <option value="gu-IN">Gujarati (gu-IN)</option>
+          <option value="kn-IN">Kannada (kn-IN)</option>
+          <option value="ml-IN">Malayalam (ml-IN)</option>
+          <option value="bn-IN">Bengali (bn-IN)</option>
+          <option value="or-IN">Odia (or-IN)</option>
+          <option value="as-IN">Assamese (as-IN)</option>
+        </select>
+        <label class="check"><input type="checkbox" id="headphones">
+          <span>I'm using headphones (lets you interrupt the agent). Without headphones the mic pauses while the agent speaks, so it can't hear itself.</span></label>
+        <div class="row" style="margin-top:14px">
+          <button class="btn primary" id="startBtn" style="flex:1">Start call</button>
+          <button class="btn danger" id="hangBtn" disabled style="flex:1">Hang up</button>
+        </div>
+        <div class="status"><span class="dot" id="dot"></span><span id="status">Idle</span></div>
+        <div class="status" id="latency"></div>
+        <div class="banner" id="banner"></div>
+        <div class="card" id="rcard"></div>
+      </div>
+
+      <div class="panel col" style="gap:0">
+        <h2>Conversation</h2>
+        <div id="transcript"><div class="msg system">Pick a retailer and start a call. You play the shopkeeper.</div></div>
+        <form class="chat-input" id="chatForm">
+          <input type="text" id="chatText" placeholder="Type what the retailer says (works in voice mode too)" autocomplete="off" disabled>
+          <button class="btn" id="sendBtn" disabled>Send</button>
+        </form>
+      </div>
+
+      <div class="col">
+        <div class="panel">
+          <h2>Order (cart)</h2>
+          <div id="cart" class="empty">Empty</div>
+        </div>
+        <div class="panel">
+          <h2>Confirmed order → OMS</h2>
+          <div id="order" class="empty">No order yet</div>
+        </div>
+        <div class="panel" style="flex:1">
+          <h2>Call events</h2>
+          <div id="events" class="empty">None</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-list">
+    <div class="panel wide">
+      <h2>Today's call list (due ≥ 80% of purchase cycle, ranked by overdue × typical order value)</h2>
+      <div id="callList" class="empty">Loading…</div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-oms">
+    <div class="panel wide">
+      <h2>Orders received by the distributor OMS (mock POST /oms/orders)</h2>
+      <div id="omsList" class="empty">Loading…</div>
+    </div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

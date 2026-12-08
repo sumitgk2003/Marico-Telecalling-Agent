@@ -1,0 +1,528 @@
+"""Deterministic business tools the LLM calls during a sales call.
+
+Design rule: the LLM handles language and conversation; everything with a
+right answer (stock, price, units, order state, confirmation) lives here.
+Every tool returns a plain dict. On failure it returns ok=False plus an
+`agent_instruction` telling the LLM what to ask or say next.
+"""
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+
+from .data import ROOT, connect
+
+ORDERS_DIR = ROOT / "orders"
+
+# Units the retailer may say. Pack-type units map 1:1 to sellable units.
+UNIT_ALIASES = {
+    "piece": "piece", "pieces": "piece", "pc": "piece", "pcs": "piece",
+    "unit": "piece", "units": "piece", "nag": "piece", "bottle": "piece",
+    "bottles": "piece", "packet": "piece", "packets": "piece", "pack": "piece",
+    "packs": "piece", "jar": "piece", "jars": "piece", "tube": "piece",
+    "sachet": "piece", "sachets": "piece", "can": "piece", "tin": "piece",
+    "dozen": "dozen", "darjan": "dozen",
+    "litre": "litre", "litres": "litre", "liter": "litre", "liters": "litre", "l": "litre",
+    "kg": "kg", "kilo": "kg", "kilos": "kg",
+    # No conversion supplied in the data -> must be clarified, never guessed.
+    "box": "box", "boxes": "box", "carton": "box", "cartons": "box",
+    "case": "box", "cases": "box", "peti": "box", "patti": "box", "dabba": "box",
+}
+
+# Cross_Sell_Opportunity label -> candidate SKUs, in priority order.
+CROSS_SELL_MAP = {
+    "Saffola Gold replenishment": ["P006", "P007"],
+    "Parachute 200 ml to 500 ml trade-up": ["P001"],
+    "Livon / Set Wet personal care cross-sell": ["P012", "P013", "P014", "P015"],
+    "Saffola Oats cross-sell": ["P009", "P010", "P011"],
+}
+
+
+def _now() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def _pack_volume(pack_size: str):
+    """'500 ml' -> ('litre', 0.5); '1 kg' -> ('kg', 1.0); '40 g' -> ('kg', 0.04)."""
+    m = re.match(r"\s*([\d.]+)\s*(ml|litre|l|g|kg)\s*$", pack_size.lower())
+    if not m:
+        return None, None
+    n, u = float(m.group(1)), m.group(2)
+    return {"ml": ("litre", n / 1000), "litre": ("litre", n), "l": ("litre", n),
+            "g": ("kg", n / 1000), "kg": ("kg", n)}[u]
+
+
+# Words that greet, fill or invite ("hello", "namaskar", "boliye", "kaun?") but do NOT confirm who the
+# person is. If a reply contains nothing else, verify_identity(True) is refused (CS15: never share
+# purchase history with an unconfirmed person). Covers the 11 languages in the data.
+NON_CONFIRMING = {
+    # English / Hinglish (Latin)
+    "hello", "helo", "hallo", "hi", "hey", "namaste", "namaskar", "namaskaram", "namskar", "vanakkam",
+    "ji", "sir", "madam", "boliye", "bolo", "bola", "boliyega", "haan?", "kaun", "kon", "who", "is", "this",
+    "speaking", "yes?", "ha?", "ram", "jai", "shri", "krishna", "salaam", "adaab", "good", "morning",
+    "afternoon", "evening",
+    # Devanagari (Hindi, Marathi)
+    "नमस्ते", "नमस्कार", "हेलो", "हॅलो", "हलो", "हाय", "जी", "बोलिए", "बोलो", "बोला", "बोलिये", "कौन", "कोण",
+    "सर", "राम", "जय", "श्री",
+    # Gujarati, Bengali/Assamese, Odia, Tamil, Telugu, Kannada, Malayalam greetings
+    "નમસ્તે", "નમસ્કાર", "હેલો", "બોલો", "નમસ্কার", "নমস্কার", "নমস্কাৰ", "হ্যালো", "হেলো", "বলুন", "কোন",
+    "ନମସ୍କାର", "ହେଲୋ", "କୁହନ୍ତୁ", "வணக்கம்", "ஹலோ", "சொல்லுங்க", "யாரு", "నమస్కారం", "నమస్తే", "హలో",
+    "చెప్పండి", "ఎవరు", "ನಮಸ್ಕಾರ", "ಹಲೋ", "ಹೇಳಿ", "ಯಾರು", "നമസ്കാരം", "ഹലോ", "പറയൂ", "ആരാ",
+}
+
+
+def confirms_identity(text: str) -> bool:
+    """True if the retailer said something beyond a greeting / filler (e.g. "haan", "yes", "ho, mich",
+    "Patel store se bol raha hoon"). The LLM still judges the meaning; this only blocks the case where
+    nothing confirming was said at all."""
+    text = re.sub(r"\[[^\]]*\]", " ", text or "")          # drop app notes like "[You were interrupted]"
+    words = [w for w in re.split(r"[\s,.!?।॥;:\"'()-]+", text.lower()) if w]
+    return any(w not in NON_CONFIRMING for w in words)
+
+
+@dataclass
+class CallSession:
+    """State of one call. The cart is the single source of truth."""
+    call_id: str = field(default_factory=lambda: "C" + uuid.uuid4().hex[:8].upper())
+    retailer: dict | None = None
+    identity_verified: bool = False
+    cart: dict = field(default_factory=dict)          # sku_id -> qty units
+    last_retailer_text: str = ""
+    agent_said: str = ""                         # everything the agent has said (cross-sell check)
+    escalated: bool = False                      # set by the app each turn; checked by verify_identity
+    cart_version: int = 0
+    summary_version_read: int = -1
+    cross_sell_offered: bool = False
+    order_id: str | None = None
+    outcome: str | None = None
+    events: list = field(default_factory=list)
+
+
+class SalesTools:
+    def __init__(self, con=None, session: CallSession | None = None):
+        self.con = con or connect()
+        self.s = session or CallSession()
+
+    # ---------------- helpers ----------------
+    def _q(self, sql, args=()):
+        return [dict(r) for r in self.con.execute(sql, args).fetchall()]
+
+    def _product(self, sku_id):
+        rows = self._q("SELECT * FROM products WHERE SKU_ID=?", (sku_id.upper(),))
+        return rows[0] if rows else None
+
+    def _stock(self, sku_id):
+        if not self.s.retailer:
+            return None
+        rows = self._q("SELECT * FROM inventory WHERE Distributor_ID=? AND SKU_ID=?",
+                       (self.s.retailer["Distributor_ID"], sku_id))
+        return rows[0] if rows else {"Available_Stock_Units": 0, "Stock_Status": "Not listed"}
+
+    def _log(self, event_type, details):
+        rid = self.s.retailer["Retailer_ID"] if self.s.retailer else None
+        self.con.execute(
+            "INSERT INTO call_events(call_id,retailer_id,event_type,details,created_at) VALUES(?,?,?,?,?)",
+            (self.s.call_id, rid, event_type, json.dumps(details, ensure_ascii=False), _now()))
+        self.con.commit()
+        self.s.events.append({"type": event_type, **details})
+
+    def _need_retailer(self):
+        if not self.s.retailer:
+            return {"ok": False, "error": "no_retailer",
+                    "agent_instruction": "Identify the retailer first."}
+        if not self.s.identity_verified:
+            return {"ok": False, "error": "identity_not_verified",
+                    "agent_instruction": "Confirm you are speaking to the named retailer/owner "
+                                         "before discussing orders or history."}
+        return None
+
+    def _line(self, sku, qty):
+        p = self._product(sku)
+        price = p["Distributor_Billing_Price_INR"]
+        return {"sku_id": sku, "brand": p["Brand"], "product": p["Product_Name"],
+                "pack_size": p["Pack_Size"], "quantity_units": qty,
+                "selling_unit": p["Selling_Unit"], "unit_price_inr": price,
+                "line_value_inr": round(price * qty, 2)}
+
+    def _alternatives(self, sku_id, limit=2):
+        p = self._product(sku_id)
+        cands = self._q("SELECT * FROM products WHERE Category=? AND SKU_ID<>?", (p["Category"], sku_id))
+        cands.sort(key=lambda c: (c["Brand"] != p["Brand"], c["Product_Name"] != p["Product_Name"]))
+        out = []
+        for c in cands:
+            st = self._stock(c["SKU_ID"])
+            if st["Available_Stock_Units"] > 0:
+                out.append({"sku_id": c["SKU_ID"], "product": c["Product_Name"],
+                            "pack_size": c["Pack_Size"], "available_units": st["Available_Stock_Units"],
+                            "price_inr": c["Distributor_Billing_Price_INR"]})
+            if len(out) >= limit:
+                break
+        return out
+
+    # ---------------- call opening ----------------
+    def start_call(self, retailer_id: str):
+        """Load retailer context before dialling. Blocks Do-Not-Call retailers."""
+        rows = self._q("""SELECT r.*, p.Preferred_Calling_Window, p.Preferred_Brands,
+                          p.Purchase_Frequency_Days, p.Typical_Order_Value_INR,
+                          p.Cross_Sell_Opportunity, p.Do_Not_Call_Flag
+                          FROM retailers r JOIN preferences p USING(Retailer_ID)
+                          WHERE r.Retailer_ID=? OR r.Synthetic_Contact_ID=?""",
+                       (retailer_id.upper(), retailer_id.upper()))
+        if not rows:
+            return {"ok": False, "error": "unknown_retailer"}
+        r = rows[0]
+        if r["Do_Not_Call_Flag"] == "Yes":
+            return {"ok": False, "error": "do_not_call",
+                    "agent_instruction": "This retailer is on the do-not-call list. Do not call."}
+        self.s.retailer = r
+        self._log("call_started", {"retailer_id": r["Retailer_ID"]})
+        return {"ok": True, "retailer_name": r["Retailer_Name"], "city": r["City"],
+                "preferred_language": r["Preferred_Language"],
+                "calling_window": r["Preferred_Calling_Window"]}
+
+    def verify_identity(self, is_correct_retailer: bool, note: str = ""):
+        """Call after the person confirms (or denies) they are the named retailer."""
+        if not self.s.retailer:
+            return self._need_retailer()
+        if not is_correct_retailer:
+            self._log("wrong_person", {"note": note})
+            self.s.outcome = "wrong_person"
+            return {"ok": True, "agent_instruction": "Apologise, do NOT share any order history, "
+                                                     "and end the call politely."}
+        if not confirms_identity(self.s.last_retailer_text):
+            self._log("identity_not_confirmed", {"heard": self.s.last_retailer_text, "note": note})
+            shop = self.s.retailer["Retailer_Name"]
+            return {"ok": False, "error": "no_explicit_confirmation",
+                    "agent_instruction": f"The retailer has not confirmed who they are (they only said "
+                                         f"\"{self.s.last_retailer_text or 'nothing yet'}\"). Do not share "
+                                         f"anything. Ask clearly, in their language, whether you are speaking "
+                                         f"with someone from {shop}, and call verify_identity again after "
+                                         f"they say yes."}
+        self.s.identity_verified = True
+        # Recommendations come back in the same call: the voice model does not reliably chain a
+        # second tool call, and must never talk about history it has not been given.
+        return {"ok": True, "recommendations": self.get_recommendations(top_n=2),
+                "agent_instruction": "Use ONLY the purchase history in `recommendations`. Lead with the "
+                                     "top item: its last order quantity, offering `offer_units` (if less "
+                                     "than last time, say only that many are in stock). Suggest at most "
+                                     "these 2 items, each once; if declined, drop it. Do not call "
+                                     "get_recommendations again."}
+
+    # ---------------- personalisation ----------------
+    def get_recommendations(self, top_n: int = 2):
+        """SKUs due for reorder + suggested quantity (capped by stock) + one cross-sell."""
+        err = self._need_retailer()
+        if err:
+            return err
+        r = self.s.retailer
+        cycle = r["Purchase_Frequency_Days"] or 30
+        pref = [b.strip().lower() for b in (r["Preferred_Brands"] or "").split(",")]
+        hist = self._q("""SELECT h.*, p.Brand, p.Product_Name, p.Pack_Size, p.Selling_Unit,
+                          p.Distributor_Billing_Price_INR AS price
+                          FROM purchase_history h JOIN products p USING(SKU_ID)
+                          WHERE h.Retailer_ID=?""", (r["Retailer_ID"],))
+        recs = []
+        for h in hist:
+            due = h["Days_Since_Last_Order"] / cycle
+            st = self._stock(h["SKU_ID"])
+            avail = st["Available_Stock_Units"]
+            base = round(h["Average_Monthly_Quantity_Units"] * cycle / 30)
+            suggested = max(1, round(0.6 * base + 0.4 * h["Last_Order_Quantity_Units"]))
+            score = due + (0.3 if h["Brand"].lower() in pref else 0) + min(h["price"] * suggested, 5000) / 20000
+            recs.append({
+                "sku_id": h["SKU_ID"], "product": h["Product_Name"], "pack_size": h["Pack_Size"],
+                "last_order_units": h["Last_Order_Quantity_Units"],
+                # what to offer: last time's quantity, or all the stock if less is available
+                "offer_units": min(h["Last_Order_Quantity_Units"], avail),
+                "previous_order_units": h["Previous_Order_Quantity_Units"],
+                "days_since_last_order": h["Days_Since_Last_Order"],
+                "suggested_units": min(suggested, avail), "available_units": avail,
+                "stock_status": st["Stock_Status"], "due_ratio": round(due, 2), "_score": score})
+        in_stock = [x for x in recs if x["available_units"] > 0]
+        in_stock.sort(key=lambda x: -x["_score"])
+        top = [{k: v for k, v in x.items() if k != "_score"} for x in in_stock[:top_n]]
+        oos = [x["product"] + " " + x["pack_size"] for x in recs if x["available_units"] == 0]
+        return {"ok": True, "reorder_cycle_days": cycle,
+                "typical_order_value_inr": r["Typical_Order_Value_INR"],
+                "recommended": top, "regularly_bought_but_out_of_stock": oos,
+                "cross_sell": self._cross_sell_candidate(),
+                "agent_instruction": "Lead with the top 1-2 items: mention the last order quantity and "
+                                     "offer `offer_units` (if that is less than last time, say only that "
+                                     "many are in stock). Offer the cross-sell only once, after the main "
+                                     "order."}
+
+    def _agent_mentioned(self, product: str) -> bool:
+        said = self.s.agent_said.lower()
+        return all(w in said for w in product.lower().split())
+
+    def _cross_sell_candidate(self):
+        label = self.s.retailer["Cross_Sell_Opportunity"]
+        for sku in CROSS_SELL_MAP.get(label, []):
+            if sku in self.s.cart:
+                continue
+            st = self._stock(sku)
+            if st["Available_Stock_Units"] > 0:
+                p = self._product(sku)
+                return {"reason": label, "sku_id": sku, "product": p["Product_Name"],
+                        "pack_size": p["Pack_Size"], "price_inr": p["Distributor_Billing_Price_INR"],
+                        "available_units": st["Available_Stock_Units"]}
+        return None
+
+    def mark_cross_sell_offered(self, accepted: bool):
+        """One cross-sell per call, and only the candidate from get_recommendations."""
+        if not self.s.retailer or not self._cross_sell_candidate() and not self.s.cross_sell_offered:
+            return {"ok": False, "error": "no_cross_sell_this_call",
+                    "agent_instruction": "There is no cross-sell for this retailer. Do not offer any other "
+                                         "product. If they are done, call get_order_summary and read it back."}
+        if self.s.cross_sell_offered:
+            return {"ok": False, "error": "cross_sell_already_offered",
+                    "agent_instruction": "Already offered once. Do not offer more products. Call "
+                                         "get_order_summary and read it back."}
+        cand = self._cross_sell_candidate()
+        if cand and not self._agent_mentioned(cand["product"]):
+            # Seen Dec 8: agent asked "anything else?", heard "no" and logged the Livon cross-sell as declined.
+            return {"ok": False, "error": "cross_sell_not_offered",
+                    "agent_instruction": f"You have not offered {cand['product']} {cand['pack_size']} "
+                                         f"(Rs {cand['price_inr']}) yet; a general 'anything else?' is not an "
+                                         f"offer. Offer it now in one short sentence, by name, and call "
+                                         f"mark_cross_sell_offered only after they answer."}
+        self.s.cross_sell_offered = True
+        self._log("cross_sell", {"accepted": accepted, "product": cand and cand["product"]})
+        if accepted:
+            return {"ok": True, "agent_instruction": "Ask how many pieces, add it with set_item_quantity, "
+                                                     "then call get_order_summary and read it back."}
+        return {"ok": True, "agent_instruction": "Accept the no. Do not offer any more products. Call "
+                                                 "get_order_summary now and read it back."}
+
+    # ---------------- catalogue ----------------
+    def search_products(self, query: str):
+        """Fuzzy product lookup. Returns ALL matching SKUs so the agent can disambiguate."""
+        q = query.lower()
+        toks = [t for t in re.findall(r"[a-z0-9]+", q) if t not in {"ka", "ki", "ke", "the", "of"}]
+        rows = self._q("SELECT * FROM products")
+        scored = []
+        for p in rows:
+            hay = f"{p['Brand']} {p['Product_Name']} {p['Pack_Size']} {p['Category']}".lower()
+            hits = sum(1 for t in toks if t in hay)
+            if hits:
+                scored.append((hits, p))
+        if not scored:
+            return {"ok": True, "matches": [], "agent_instruction": "No product matched; ask the retailer to rephrase."}
+        best = max(h for h, _ in scored)
+        out = []
+        for h, p in scored:
+            if h == best:
+                st = self._stock(p["SKU_ID"]) if self.s.retailer else None
+                out.append({"sku_id": p["SKU_ID"], "product": p["Product_Name"], "pack_size": p["Pack_Size"],
+                            "price_inr": p["Distributor_Billing_Price_INR"], "mrp_inr": p["MRP_INR"],
+                            "selling_unit": p["Selling_Unit"],
+                            "available_units": st["Available_Stock_Units"] if st else None})
+                if st and st["Available_Stock_Units"] == 0:
+                    out[-1]["out_of_stock"] = True
+                    out[-1]["alternatives"] = self._alternatives(p["SKU_ID"])
+        res = {"ok": True, "matches": out}
+        if len(out) > 1:
+            res["agent_instruction"] = "Several SKUs match. Ask which pack size/variant before adding."
+        elif out and out[0].get("out_of_stock"):
+            res["agent_instruction"] = ("Out of stock at their distributor. Say so plainly and offer at most the "
+                                        "first listed alternative, once, without pressure. Never suggest "
+                                        "a product that is not in `alternatives`.")
+        return res
+
+    # ---------------- cart ----------------
+    def _resolve_product(self, product: str):
+        """sku_id or spoken product name -> (product row, error dict). Never picks among several matches."""
+        p = self._product(product)
+        if p:
+            return p, None
+        matches = self.search_products(product)["matches"]
+        if len(matches) == 1:
+            return self._product(matches[0]["sku_id"]), None
+        if not matches:
+            return None, {"ok": False, "error": "product_not_found",
+                          "agent_instruction": f"No product matches '{product}'. Ask the retailer to say the "
+                                               "brand and pack size again."}
+        return None, {"ok": False, "error": "ambiguous_product",
+                      "matches": [{k: m[k] for k in ("sku_id", "product", "pack_size", "available_units")}
+                                  for m in matches],
+                      "agent_instruction": "Several products match. Ask which one (variant / pack size), "
+                                           "then call set_item_quantity again with its sku_id. Nothing was added."}
+
+    def set_item_quantity(self, product: str, quantity: float, unit: str = "piece"):
+        """Set (not add) the quantity for a product (sku_id or spoken name). quantity=0 removes it."""
+        err = self._need_retailer()
+        if err:
+            return err
+        p, err = self._resolve_product(product)
+        if err:
+            return err
+        sku = p["SKU_ID"]
+        u = UNIT_ALIASES.get(unit.strip().lower())
+        if u is None:
+            return {"ok": False, "error": "unknown_unit",
+                    "agent_instruction": f"Unit '{unit}' not understood. Ask the retailer how many pieces."}
+        if u == "box":
+            return {"ok": False, "error": "box_conversion_unknown",
+                    "agent_instruction": f"Nothing was added. We have no box/carton size for {p['Product_Name']} "
+                                         f"{p['Pack_Size']}. Ask for the TOTAL number of pieces, e.g. 'Kul kitne "
+                                         "piece bhejun?'. Do not ask how many pieces are in a box, and never "
+                                         "multiply anything yourself."}
+        if u == "dozen":
+            units = quantity * 12
+        elif u in ("litre", "kg"):
+            base_u, vol = _pack_volume(p["Pack_Size"])
+            if base_u != u or not vol:
+                return {"ok": False, "error": "unit_mismatch",
+                        "agent_instruction": f"{p['Product_Name']} is sold as {p['Pack_Size']} {p['Selling_Unit']}. Ask for number of packs."}
+            units = quantity / vol
+        else:
+            units = quantity
+        if abs(units - round(units)) > 1e-6:
+            return {"ok": False, "error": "non_integer_units",
+                    "agent_instruction": f"{quantity} {unit} is not a whole number of {p['Pack_Size']} packs. Clarify."}
+        units = int(round(units))
+        if units < 0:
+            return {"ok": False, "error": "negative_quantity"}
+        if units == 0:
+            self.s.cart.pop(sku, None)
+            self.s.cart_version += 1
+            self._log("cart_remove", {"sku_id": sku})
+            return {"ok": True, "removed": sku, "cart": self.view_cart()["lines"]}
+        if units < p["MOQ_Units"]:
+            return {"ok": False, "error": "below_moq", "moq_units": p["MOQ_Units"]}
+        st = self._stock(sku)
+        avail = st["Available_Stock_Units"]
+        if avail == 0:
+            return {"ok": False, "error": "out_of_stock", "alternatives": self._alternatives(sku),
+                    "agent_instruction": "Say it is out of stock at their distributor. Offer at most one "
+                                         "relevant in-stock alternative, without pressure."}
+        if units > avail:
+            return {"ok": False, "error": "exceeds_stock", "requested_units": units, "available_units": avail,
+                    "agent_instruction": f"Nothing was changed. Only {avail} units are in stock at their "
+                                         f"distributor right now. Ask whether to send {avail} instead. We have "
+                                         "no restock date: never promise when more will come; if asked, say "
+                                         "the sales rep will confirm (escalate_to_human) and continue."}
+        self.s.cart[sku] = units
+        self.s.cart_version += 1
+        self._log("cart_set", {"sku_id": sku, "units": units})
+        return {"ok": True, "line": self._line(sku, units), "cart_total_inr": self.view_cart()["total_value_inr"]}
+
+    def view_cart(self):
+        lines = [self._line(s, q) for s, q in self.s.cart.items()]
+        return {"ok": True, "lines": lines, "total_value_inr": round(sum(l["line_value_inr"] for l in lines), 2)}
+
+    def get_order_summary(self):
+        """Read-back text. Must be called (and read out) after the last cart change before confirming."""
+        c = self.view_cart()
+        if not c["lines"]:
+            return {"ok": False, "error": "empty_cart"}
+        self.s.summary_version_read = self.s.cart_version
+        return {**c, "agent_instruction": f"Read back EVERY line (product, pack, quantity) and the exact "
+                                          f"total of {c['total_value_inr']:g} rupees (never 'about' / "
+                                          f"'lagbhag': it is exact), then ask for explicit confirmation."}
+
+    def confirm_order(self, retailer_said_yes: bool):
+        """Finalise only after a fresh read-back and an explicit yes."""
+        err = self._need_retailer()
+        if err:
+            return err
+        if not self.s.cart:
+            return {"ok": False, "error": "empty_cart"}
+        if self.s.summary_version_read != self.s.cart_version:
+            return {"ok": False, "error": "summary_stale",
+                    "agent_instruction": "The order changed after the last read-back. Call get_order_summary, "
+                                         "read it out again, and get confirmation."}
+        if not retailer_said_yes:
+            return {"ok": False, "error": "not_confirmed"}
+        for sku, q in self.s.cart.items():  # re-validate stock at commit time
+            if q > self._stock(sku)["Available_Stock_Units"]:
+                return {"ok": False, "error": "stock_changed", "sku_id": sku}
+        r = self.s.retailer
+        cart = self.view_cart()
+        order_id = "ORD-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:6].upper()
+        payload = {
+            "order_id": order_id, "call_id": self.s.call_id, "created_at": _now(),
+            "retailer_id": r["Retailer_ID"], "retailer_name": r["Retailer_Name"],
+            "distributor_id": r["Distributor_ID"], "channel": "AI_TELECALL",
+            "lines": cart["lines"], "total_value_inr": cart["total_value_inr"],
+            "pricing_basis": "Distributor_Billing_Price_INR",
+            "confirmation_status": "CONFIRMED_BY_RETAILER",
+        }
+        self.con.execute("INSERT INTO orders VALUES(?,?,?,?,?,?,?,?)",
+                         (order_id, self.s.call_id, r["Retailer_ID"], r["Distributor_ID"], payload["created_at"],
+                          payload["total_value_inr"], "CONFIRMED", json.dumps(payload, ensure_ascii=False)))
+        self.con.commit()
+        ORDERS_DIR.mkdir(exist_ok=True)
+        (ORDERS_DIR / f"{order_id}.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+        self.s.order_id, self.s.outcome = order_id, "order_placed"
+        self._log("order_confirmed", {"order_id": order_id, "total": payload["total_value_inr"]})
+        return {"ok": True, "order": payload,
+                "agent_instruction": "Tell them the order is placed with their distributor, thank them in one "
+                                     "sentence, and call end_call with outcome 'order_placed'."}
+
+    # ---------------- exceptions ----------------
+    def schedule_callback(self, when: str, reason: str = ""):
+        """A callback needs a clock time ("kal shaam 6 baje", "tomorrow 11 am"); "kal" alone is not enough."""
+        if not re.search(r"\d", when or ""):
+            return {"ok": False, "error": "callback_time_unclear",
+                    "agent_instruction": "Ask what time suits them for the callback (e.g. 'kal kitne baje "
+                                         "call karoon?'). Then call schedule_callback again with that time."}
+        prior = [e for e in self.s.events if e["type"] == "callback"]
+        self._log("callback", {"when": when, "reason": reason, "rescheduled": bool(prior)})
+        self.s.outcome = self.s.outcome or "callback"
+        return {"ok": True, "agent_instruction": "Repeat the callback time, close politely in one sentence, and call end_call with outcome 'callback'. Do not push an order."}
+
+    def log_complaint(self, description: str, related_sku: str = "", order_reference: str = ""):
+        self._log("complaint", {"description": description, "sku_id": related_sku, "order_ref": order_reference})
+        self._log("escalation", {"reason": "complaint", "route_to": "distributor_sales_rep"})
+        return {"ok": True, "agent_instruction": "Apologise, confirm the complaint is recorded and that a sales "
+                                                 "rep will follow up within 24 hours. Then ask if they still want "
+                                                 "to place today's order."}
+
+    def escalate_to_human(self, reason: str):
+        """Hand a question or problem to a human sales rep. The call itself carries on: an open question
+        (delivery date, restock, scheme) is no reason to drop today's order."""
+        self._log("escalation", {"reason": reason, "route_to": "human_sales_rep"})
+        self.s.escalated = True
+        return {"ok": True, "agent_instruction": "Tell the retailer, in one sentence, that a sales representative "
+                                                 "will call them back about this. Then CONTINUE the call: go back "
+                                                 "to the open question or today's order (e.g. the items still "
+                                                 "pending). Only end the call if the retailer says they want to "
+                                                 "stop or asked to talk to a person instead of you."}
+
+    def request_discount(self, details: str):
+        """Agent cannot authorise discounts; it records the request instead."""
+        self._log("discount_request", {"details": details})
+        return {"ok": True, "authorised": False,
+                "agent_instruction": "Say you cannot offer extra discounts; the request is noted for the sales rep."}
+
+    def set_do_not_call(self, reason: str = ""):
+        self._log("do_not_call", {"reason": reason})
+        if self.s.retailer:
+            self.con.execute("UPDATE preferences SET Do_Not_Call_Flag='Yes' WHERE Retailer_ID=?",
+                             (self.s.retailer["Retailer_ID"],))
+            self.con.commit()
+        self.s.outcome = "do_not_call"
+        return {"ok": True, "agent_instruction": "Acknowledge, apologise for the disturbance, end the call."}
+
+    def log_market_insight(self, insight: str):
+        self._log("market_insight", {"insight": insight})
+        return {"ok": True}
+
+    def end_call(self, outcome: str):
+        if not self.s.outcome and self.s.escalated and outcome == "no_order":
+            outcome = "escalated"           # nothing ordered, but a rep has something to follow up
+        self.s.outcome = self.s.outcome or outcome
+        self._log("call_ended", {"outcome": self.s.outcome})
+        return {"ok": True, "outcome": self.s.outcome, "order_id": self.s.order_id}
+
+
+# Tool names exposed to the LLM (function-calling schema is built from these).
+LLM_TOOLS = ["verify_identity", "get_recommendations", "search_products", "set_item_quantity",
+             "view_cart", "get_order_summary", "confirm_order", "mark_cross_sell_offered",
+             "schedule_callback", "log_complaint", "escalate_to_human", "request_discount",
+             "set_do_not_call", "log_market_insight", "end_call"]

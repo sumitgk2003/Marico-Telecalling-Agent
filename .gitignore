@@ -1,0 +1,8 @@
+.env
+marico.db
+orders/
+__pycache__/
+.pytest_cache/
+.venv/
+voice_samples/
+filler_cache/

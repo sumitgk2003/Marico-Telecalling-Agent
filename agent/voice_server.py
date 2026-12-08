@@ -130,6 +130,13 @@ class Call:
         with suppress(Exception):
             await self.ws.send_json(_jsonable(msg))
 
+    async def emit_stage(self):
+        """Sales stage pill in the UI (§7.5); sent only when it changes."""
+        stage = self.tools.stage() if self.tools.s.retailer else None
+        if stage and stage != getattr(self, "_stage", None):
+            self._stage = stage
+            await self.emit(type="stage", stage=stage)
+
     async def after_tool(self, name: str, args: dict, result: dict):
         """Push tool activity, cart and events to the UI; hand confirmed orders to the OMS."""
         await self.emit(type="tool", name=name, args=args, ok=result.get("ok"),
@@ -143,6 +150,7 @@ class Call:
             await self.push_to_oms(order)
         if name == "end_call" and result.get("ok"):
             self.ended = True
+        await self.emit_stage()
 
     async def push_to_oms(self, order: dict):
         try:
@@ -156,7 +164,8 @@ class Call:
 
     async def finish(self, reason: str):
         if not any(e["type"] == "call_ended" for e in self.tools.s.events):
-            self.tools.end_call("no_order")          # keeps an earlier outcome (callback, escalated...)
+            self.tools.close_call("no_order")          # keeps an earlier outcome (callback, escalated...)
+        await self.emit_stage()
         await self.emit(type="call_ended", outcome=self.tools.s.outcome, order_id=self.tools.s.order_id,
                         reason=reason, events=self.tools.s.events)
         self.closed.set()
@@ -284,6 +293,7 @@ async def run_text(call: Call):
         for n, a, r in events:
             await call.after_tool(n, a, r)
         events.clear()
+        await call.emit_stage()
         await call.emit(type="transcript", role="agent", text=reply, final=True)
 
     await call.emit(type="status", text=f"text mode ({DEFAULT_MODEL})")
@@ -531,6 +541,7 @@ async def run_hybrid(call: Call):
         for n, a, r in events:
             await call.after_tool(n, a, r)
         events.clear()
+        await call.emit_stage()
         if not inbox.empty() and not agent.ended:
             # The retailer kept talking while we were thinking: this reply is already stale. Don't say it;
             # answer everything they said in one go instead (no more replying to old sentences one by one).
@@ -607,6 +618,7 @@ async def ws_call(ws: WebSocket, retailer_id: str, mode: str = "hybrid"):
         return
     call = Call(ws, tools)
     await call.emit(type="call_started", call_id=tools.s.call_id, mode=mode, **start)
+    await call.emit_stage()
     reason = "ended"
     try:
         runner = {"voice": run_voice, "text": run_text, "hybrid": run_hybrid}.get(mode, run_hybrid)

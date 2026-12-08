@@ -67,6 +67,16 @@ function toolLine(m) {
 }
 
 // ---------------------------------------------------------------- side panels
+const STAGES = ["GREET", "VERIFY", "REPLENISH", "CROSS_SELL", "READ_BACK", "CONFIRMED"];
+const STAGE_LABEL = { GREET: "Greet", VERIFY: "Verify", REPLENISH: "Reorder", CROSS_SELL: "Cross-sell",
+  READ_BACK: "Read-back", CONFIRMED: "Confirmed", CALLBACK: "Callback", ESCALATED: "Escalated",
+  NO_ORDER: "No order", CANCELLED: "Cancelled", DNC: "Do not call", WRONG_PERSON: "Wrong person" };
+function renderStage(stage) {
+  const exit = !STAGES.includes(stage), at = exit ? -1 : STAGES.indexOf(stage);
+  $("stages").innerHTML = STAGES.map((s, i) =>
+    `<span class="stage ${i < at ? "done" : i === at ? "now" : ""}">${STAGE_LABEL[s]}</span>`).join("") +
+    (exit ? `<span class="stage exit">${STAGE_LABEL[stage] || stage}</span>` : "");
+}
 function renderCart(c) {
   if (!c.lines || !c.lines.length) { $("cart").className = "empty"; $("cart").textContent = "Empty"; return; }
   $("cart").className = "";
@@ -254,7 +264,7 @@ function speakFallback(text) {         // Gemini voice failed: browser voice so 
 async function startCall() {
   const rid = $("retailer").value, mode = document.querySelector("input[name=mode]:checked").value;
   $("transcript").innerHTML = ""; lastBubble = null;
-  renderCart({}); renderEvents([]); $("order").className = "empty"; $("order").textContent = "No order yet";
+  renderCart({}); renderEvents([]); $("stages").innerHTML = ""; $("order").className = "empty"; $("order").textContent = "No order yet";
   $("banner").className = "banner"; $("latency").textContent = "";
   setInCall(true);
   status("Dialling…", true);
@@ -315,6 +325,7 @@ function onMessage(m) {
       break;
     case "tool": toolLine(m); break;
     case "cart": renderCart(m); break;
+    case "stage": renderStage(m.stage); break;
     case "events": renderEvents(m.events); break;
     case "order": window._order = m.order; renderOrder(m.order); break;
     case "oms": renderOrder(window._order, m); break;

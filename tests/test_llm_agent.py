@@ -199,3 +199,12 @@ def test_agent_speech_is_recorded_for_cross_sell_check(tools):
     agent, _, _ = agent_with(tools, ["Livon Serum 50 ml bhi rakhenge?"])
     agent.send("haan ji main hi hoon")
     assert "Livon Serum 50 ml" in tools.s.agent_said
+
+
+def test_language_switch_note_carries_call_state(tools):
+    agent, models, _ = agent_with(tools, ["ok", "ok"])
+    notes = lambda: " ".join(p.text for p in models.sent[-1][-1].parts[1:])
+    tools.s.identity_verified = True
+    tools.s.cart["P001"] = 1
+    agent.send("आई वांट 10 पीसेस")
+    assert "Call stage: " in notes() and "not been read back" in notes()

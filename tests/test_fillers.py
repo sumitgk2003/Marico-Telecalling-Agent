@@ -138,3 +138,14 @@ def test_looped_filler_audio_rejected_and_dropped_from_cache(tmp_path):
 
 def bank_store(tmp_path, line, pcm):
     return FillerBank("Kore", cache_dir=tmp_path).store(line, pcm)
+
+
+def test_complaint_words_beat_stock_words():
+    assert topic_for([], "pichhli baar ek bottle leak thi") == "complaint"      # R004 replay, Dec 8
+    assert topic_for([], "मागच्या वेळी दोन बॉटल फुटलेल्या होत्या") == "complaint"
+
+
+def test_hindi_imperative_do_is_not_a_number():
+    assert topic_for([], "order cancel kar do") == "hold"        # R004 replay: got "stock check"
+    assert topic_for([], "haan bhej do") == "hold"
+    assert topic_for([], "दो बोतल भेज दो") == "stock"            # the unit still marks a quantity

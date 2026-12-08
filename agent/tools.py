@@ -98,10 +98,15 @@ class CallSession:
     agent_said: str = ""                         # everything the agent has said (cross-sell check)
     turn_cart_size: int = 0                      # cart lines when the retailer's current turn began
     cancel_asked: bool = False                   # cancel_order asked "cancel the whole order?" once
+    turns: int = 0                               # retailer utterances so far
+    cancelled_at_turn: int = -1                  # retailer turn in which the order was cancelled
+    cancel_reason: str = ""
     escalated: bool = False                      # set by the app each turn; checked by verify_identity
     cart_version: int = 0
     summary_version_read: int = -1
     cross_sell_offered: bool = False
+    cross_sell_nudged: bool = False              # read-back refused once because the cross-sell was skipped
+    recommended: list = field(default_factory=list)   # sku_ids recommended at verify_identity
     order_id: str | None = None
     outcome: str | None = None
     events: list = field(default_factory=list)
@@ -139,6 +144,7 @@ class SalesTools:
         """The app calls this with each retailer utterance (before the agent acts on it)."""
         self.s.last_retailer_text = text
         self.s.turn_cart_size = len(self.s.cart)
+        self.s.turns += 1
 
     def _usual_units(self, sku: str) -> tuple[int, int]:
         """(usual units for this SKU, threshold above which a quantity must be confirmed)."""
@@ -228,12 +234,78 @@ class SalesTools:
         self.s.identity_verified = True
         # Recommendations come back in the same call: the voice model does not reliably chain a
         # second tool call, and must never talk about history it has not been given.
-        return {"ok": True, "recommendations": self.get_recommendations(top_n=2),
+        recs = self.get_recommendations(top_n=2)
+        self._log("stage", {"stage": "REPLENISH"})
+        return {"ok": True, "recommendations": recs,
                 "agent_instruction": "Use ONLY the purchase history in `recommendations`. Lead with the "
                                      "top item: its last order quantity, offering `offer_units` (if less "
                                      "than last time, say only that many are in stock). Suggest at most "
                                      "these 2 items, each once; if declined, drop it. Do not call "
                                      "get_recommendations again."}
+
+    # ---------------- sales stage (CLAUDE.md §7.5) ----------------
+    def stage(self) -> str:
+        """Where the call is, derived from what actually happened (so it can never drift from the cart):
+        GREET -> VERIFY -> REPLENISH -> CROSS_SELL -> READ_BACK -> CONFIRMED, or an exit
+        (CALLBACK / ESCALATED / NO_ORDER / CANCELLED / DNC / WRONG_PERSON)."""
+        exits = {"order_placed": "CONFIRMED", "callback": "CALLBACK", "escalated": "ESCALATED",
+                 "do_not_call": "DNC", "wrong_person": "WRONG_PERSON", "no_order": "NO_ORDER",
+                 "order_cancelled": "CANCELLED", "retailer_hung_up": "NO_ORDER"}
+        if self.s.outcome in exits:
+            return exits[self.s.outcome]
+        if not self.s.identity_verified:
+            return "VERIFY" if self.s.last_retailer_text else "GREET"
+        if self.s.cancelled_at_turn >= 0 and not self.s.cart:
+            return "CANCELLED"
+        if self.s.cart and self.s.summary_version_read == self.s.cart_version:
+            return "READ_BACK"
+        cand = self._cross_sell_candidate()
+        if self.s.cross_sell_offered or (self.s.cart and cand and self._agent_mentioned(cand["product"])):
+            return "CROSS_SELL"
+        return "REPLENISH"
+
+    def _pending(self) -> list[str]:
+        """Open items the agent must not forget after a complaint / escalation / language switch."""
+        out, types_ = [], [e["type"] for e in self.s.events]
+        if "complaint" in types_:
+            out.append("A complaint is logged and a rep will follow up; resume today's order.")
+        if "escalation" in types_ and "complaint" not in types_:
+            out.append("A question was handed to the sales rep; continue with today's order.")
+        for sku in self.s.recommended:
+            p = self._product(sku)
+            if sku not in self.s.cart and p and not self._agent_mentioned(p["Product_Name"]):
+                out.append(f"Recommended item not discussed yet: {p['Product_Name']} {p['Pack_Size']} ({sku}).")
+        cand = self._cross_sell_candidate()
+        if self.s.cart and cand and not self.s.cross_sell_offered:
+            out.append(f"Cross-sell not offered yet: {cand['product']} {cand['pack_size']} "
+                       f"(Rs {cand['price_inr']}), offer it once by name.")
+        if self.s.cart and self.s.summary_version_read != self.s.cart_version:
+            out.append("The order has not been read back since the last change.")
+        return out
+
+    def _state_brief(self) -> dict:
+        """Stage + open items, returned inline by tools that interrupt the sales flow (complaint, escalation)
+        so the agent resumes where it was without an extra get_call_state round trip."""
+        return {"stage": self.stage(), "pending": self._pending() if self.s.identity_verified else []}
+
+    def get_call_state(self):
+        """Where the call stands: stage, cart, cross-sell status and open items. Use it to get back on
+        track after a complaint, an escalation or a language switch."""
+        err = self._need_retailer()
+        if err:
+            return err
+        stage, cand = self.stage(), self._cross_sell_candidate() if self.s.identity_verified else None
+        next_step = {
+            "GREET": "Greet and ask if they are the retailer.",
+            "VERIFY": "Confirm who you are speaking with, then call verify_identity.",
+            "REPLENISH": "Continue with the recommended items / what they want to order.",
+            "CROSS_SELL": "Finish the cross-sell answer, then call get_order_summary and read it back.",
+            "READ_BACK": "Ask for a clear yes to the order you read back, then confirm_order.",
+        }.get(stage, "The call is finished: say goodbye and call end_call if not done.")
+        return {"ok": True, "stage": stage, "cart": self.view_cart(),
+                "cross_sell_offered": self.s.cross_sell_offered,
+                "cross_sell_candidate": None if self.s.cross_sell_offered else cand,
+                "pending": self._pending(), "agent_instruction": next_step}
 
     # ---------------- personalisation ----------------
     def get_recommendations(self, top_n: int = 2):
@@ -268,6 +340,7 @@ class SalesTools:
         in_stock = [x for x in recs if x["available_units"] > 0]
         in_stock.sort(key=lambda x: -x["_score"])
         top = [{k: v for k, v in x.items() if k != "_score"} for x in in_stock[:top_n]]
+        self.s.recommended = [x["sku_id"] for x in top]     # the cross-sell must be something else
         oos = [x["product"] + " " + x["pack_size"] for x in recs if x["available_units"] == 0]
         return {"ok": True, "reorder_cycle_days": cycle,
                 "typical_order_value_inr": r["Typical_Order_Value_INR"],
@@ -283,9 +356,15 @@ class SalesTools:
         return all(w in said for w in product.lower().split())
 
     def _cross_sell_candidate(self):
+        """A product the retailer does not already buy, so it is stable through the call. Seen Dec 8 (R004):
+        the candidate was Livon Serum 50 ml, also their top reorder item; once ordered, the candidate
+        silently became Set Wet Gel and the agent, still told 'Livon Serum', invented a Saffola offer."""
         label = self.s.retailer["Cross_Sell_Opportunity"]
-        for sku in CROSS_SELL_MAP.get(label, []):
-            if sku in self.s.cart:
+        bought = {h["SKU_ID"] for h in self._q("SELECT SKU_ID FROM purchase_history WHERE Retailer_ID=?",
+                                                (self.s.retailer["Retailer_ID"],))}
+        skus = CROSS_SELL_MAP.get(label, [])
+        for sku in [x for x in skus if x not in bought] + [x for x in skus if x in bought]:
+            if sku in self.s.cart or sku in self.s.recommended:
                 continue
             st = self._stock(sku)
             if st["Available_Stock_Units"] > 0:
@@ -301,6 +380,10 @@ class SalesTools:
             return {"ok": False, "error": "no_cross_sell_this_call",
                     "agent_instruction": "There is no cross-sell for this retailer. Do not offer any other "
                                          "product. If they are done, call get_order_summary and read it back."}
+        if not self.s.cart:
+            return {"ok": False, "error": "cart_empty",
+                    "agent_instruction": "The cross-sell comes after the main order. First settle what they "
+                                         "want to order; if they want nothing, do not push another product."}
         if self.s.cross_sell_offered:
             return {"ok": False, "error": "cross_sell_already_offered",
                     "agent_instruction": "Already offered once. Do not offer more products. Call "
@@ -476,7 +559,18 @@ class SalesTools:
         c = self.view_cart()
         if not c["lines"]:
             return {"ok": False, "error": "empty_cart"}
+        cand = self._cross_sell_candidate() if self.s.retailer else None
+        if cand and not self.s.cross_sell_offered and not self.s.cross_sell_nudged:
+            # Seen Dec 8 (R008 replay): agent went from the replenishment straight to "anything else?" and the
+            # read-back. Asked once; a second call reads back anyway (retailer in a hurry is fine).
+            self.s.cross_sell_nudged = True
+            return {"ok": False, "error": "cross_sell_pending",
+                    "agent_instruction": f"Before the read-back, offer the cross-sell once, by name: "
+                                         f"{cand['product']} {cand['pack_size']} at Rs {cand['price_inr']} "
+                                         f"(reason: {cand['reason']}). One short sentence. After their answer "
+                                         f"call mark_cross_sell_offered, then get_order_summary."}
         self.s.summary_version_read = self.s.cart_version
+        self._log("stage", {"stage": "READ_BACK"})
         return {**c, "agent_instruction": f"Read back EVERY line (product, pack, quantity) and the exact "
                                           f"total of {c['total_value_inr']:g} rupees (never 'about' / "
                                           f"'lagbhag': it is exact), then ask for explicit confirmation."}
@@ -488,7 +582,7 @@ class SalesTools:
             return err
         if not self.s.cart:
             return {"ok": False, "error": "empty_cart"}
-        if self.s.summary_version_read != self.s.cart_version:
+        if self.stage() != "READ_BACK":            # same as: cart changed since the last read-back
             return {"ok": False, "error": "summary_stale",
                     "agent_instruction": "The order changed after the last read-back. Call get_order_summary, "
                                          "read it out again, and get confirmation."}
@@ -535,7 +629,7 @@ class SalesTools:
     def log_complaint(self, description: str, related_sku: str = "", order_reference: str = ""):
         self._log("complaint", {"description": description, "sku_id": related_sku, "order_ref": order_reference})
         self._log("escalation", {"reason": "complaint", "route_to": "distributor_sales_rep"})
-        return {"ok": True, "agent_instruction": "Apologise, confirm the complaint is recorded and that a sales "
+        return {"ok": True, "call_state": self._state_brief(), "agent_instruction": "Apologise, confirm the complaint is recorded and that a sales "
                                                  "rep will follow up within 24 hours. Then ask if they still want "
                                                  "to place today's order."}
 
@@ -544,7 +638,7 @@ class SalesTools:
         (delivery date, restock, scheme) is no reason to drop today's order."""
         self._log("escalation", {"reason": reason, "route_to": "human_sales_rep"})
         self.s.escalated = True
-        return {"ok": True, "agent_instruction": "Tell the retailer, in one sentence, that a sales representative "
+        return {"ok": True, "call_state": self._state_brief(), "agent_instruction": "Tell the retailer, in one sentence, that a sales representative "
                                                  "will call them back about this. Then CONTINUE the call: go back "
                                                  "to the open question or today's order (e.g. the items still "
                                                  "pending). Only end the call if the retailer says they want to "
@@ -592,6 +686,7 @@ class SalesTools:
                                       "value_inr": c["total_value_inr"], "reason": reason})
         self.s.cart.clear()
         self.s.cart_version += 1
+        self.s.cancelled_at_turn, self.s.cancel_reason = self.s.turns, (reason or "").strip()
         return {"ok": True, "cancelled_value_inr": c["total_value_inr"],
                 "agent_instruction": "Acknowledge the cancellation politely. Do NOT ask whether they want a "
                                      "new order. If the reason was price/discount, say the sales rep will "
@@ -601,6 +696,21 @@ class SalesTools:
                                      "'callback' after schedule_callback) in the SAME turn as the goodbye."}
 
     def end_call(self, outcome: str):
+        """Close the call (LLM tool). Right after a cancellation the retailer must first get the chance to
+        say why and to take a callback: seen 2 of 2 runs (Dec 8), the agent said goodbye at once."""
+        just_cancelled = self.s.cancelled_at_turn == self.s.turns and self.s.cancelled_at_turn >= 0
+        if just_cancelled and not any(e["type"] == "callback" for e in self.s.events):
+            ask_why = "" if self.s.cancel_reason else "ask briefly why they cancelled (price, stock, timing?) and "
+            return {"ok": False, "error": "callback_not_offered",
+                    "agent_instruction": f"Do not say goodbye yet. Acknowledge the cancellation, {ask_why}ask "
+                                         f"once whether a callback later would suit them. Then wait for their "
+                                         f"answer; end_call after it (or schedule_callback if they agree)."}
+        return self.close_call(outcome)
+
+    def close_call(self, outcome: str):
+        """Close the call from the app (hang-up, disconnect) or after end_call's checks."""
+        if outcome == "no_order" and self.s.cancelled_at_turn >= 0 and not self.s.cart:
+            outcome = "order_cancelled"
         if not self.s.outcome and self.s.escalated and outcome == "no_order":
             outcome = "escalated"           # nothing ordered, but a rep has something to follow up
         self.s.outcome = self.s.outcome or outcome
@@ -612,4 +722,4 @@ class SalesTools:
 LLM_TOOLS = ["verify_identity", "get_recommendations", "search_products", "set_item_quantity",
              "view_cart", "get_order_summary", "confirm_order", "mark_cross_sell_offered",
              "schedule_callback", "log_complaint", "escalate_to_human", "request_discount",
-             "set_do_not_call", "log_market_insight", "cancel_order", "end_call"]
+             "set_do_not_call", "log_market_insight", "cancel_order", "get_call_state", "end_call"]

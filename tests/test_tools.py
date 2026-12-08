@@ -166,6 +166,8 @@ def test_cross_sell_once_and_only_when_available(con):  # CS14
                        AND Cross_Sell_Opportunity='Livon / Set Wet personal care cross-sell'""")[0]
     t = tools_for(con, rid)
     cand = t.get_recommendations()["cross_sell"]
+    assert t.mark_cross_sell_offered(False)["error"] == "cart_empty"          # §7.5: after the main order
+    t.s.cart["P001"] = 1
     t.s.agent_said += f"Kuch aur lena hai?\n"           # a general question is not an offer (Dec 8, R003)
     r = t.mark_cross_sell_offered(False)
     assert r["error"] == "cross_sell_not_offered" and cand["product"] in r["agent_instruction"]
@@ -265,4 +267,109 @@ def test_cancel_whole_order_asks_once_and_is_recorded(con):  # R008 Dec 8: one "
     assert r["ok"] and not t.s.cart and "new order" in r["agent_instruction"]
     ev = [e for e in t.s.events if e["type"] == "order_cancelled"][0]
     assert ev["value_inr"] == r["cancelled_value_inr"] > 0 and ev["reason"] == "discount refused"
+    r = t.end_call("order_cancelled")                         # same turn: offer a callback first
+    assert r["error"] == "callback_not_offered" and "why" not in r["agent_instruction"]   # reason known
+    t.heard("नको, नंतर बघू")
     assert t.end_call("order_cancelled")["outcome"] == "order_cancelled"
+
+
+def test_cancel_without_reason_asks_why_and_callback_allows_close(con):
+    t = tools_for(con, "R002")
+    t.s.cart["P001"] = 2
+    t.heard("cancel kar do")
+    t.cancel_order()
+    t.heard("haan poora cancel")
+    assert t.cancel_order(retailer_confirmed=True)["ok"]
+    assert "why" in t.end_call("order_cancelled")["agent_instruction"]
+    assert t.stage() == "CANCELLED"
+    t.schedule_callback("kal 11 baje", "after cancel")
+    assert t.end_call("callback")["ok"]
+
+
+def test_app_close_skips_checks(con):
+    t = tools_for(con, "R002")
+    t.s.cart["P001"] = 2
+    t.heard("cancel"); t.cancel_order(); t.heard("haan"); t.cancel_order("x", retailer_confirmed=True)
+    assert t.close_call("no_order")["outcome"] == "order_cancelled"   # hang-up always closes, keeps the fact
+
+
+# ---------------- §7.5 sales stages ----------------
+def _livon_retailer(con):
+    return find(con, """SELECT Retailer_ID FROM preferences WHERE Do_Not_Call_Flag='No'
+                        AND Cross_Sell_Opportunity='Livon / Set Wet personal care cross-sell'""")[0]
+
+
+def test_stage_flow_greet_to_confirmed(con):
+    t = SalesTools(con)
+    t.start_call(_livon_retailer(con))
+    assert t.stage() == "GREET"
+    t.heard("haan ji bolo, main hi hoon")
+    assert t.stage() == "VERIFY"
+    recs = t.verify_identity(True)["recommendations"]["recommended"]
+    assert t.stage() == "REPLENISH" and t.s.recommended == [x["sku_id"] for x in recs]
+    sku = recs[0]["sku_id"]
+    assert t.set_item_quantity(sku, recs[0]["offer_units"], confirmed_unusual=True)["ok"]
+    assert t.stage() == "REPLENISH"                     # cross-sell not offered yet
+    cand = t._cross_sell_candidate()
+    t.s.agent_said += f"{cand['product']} {cand['pack_size']} bhi try karenge?\n"
+    assert t.stage() == "CROSS_SELL"
+    assert t.mark_cross_sell_offered(False)["ok"]
+    assert t.get_order_summary()["ok"] and t.stage() == "READ_BACK"
+    assert t.set_item_quantity(sku, 1)["ok"]
+    assert t.stage() == "CROSS_SELL"                    # changed after read-back: summary stale
+    assert t.confirm_order(True)["error"] == "summary_stale"
+    t.get_order_summary()
+    assert t.confirm_order(True)["ok"] and t.stage() == "CONFIRMED"
+
+
+def test_read_back_refused_once_when_cross_sell_skipped(con):
+    t = tools_for(con, _livon_retailer(con))
+    t.s.cart["P001"] = 1
+    r = t.get_order_summary()
+    assert r["error"] == "cross_sell_pending" and t._cross_sell_candidate()["product"] in r["agent_instruction"]
+    assert t.get_order_summary()["ok"]                  # second time: the retailer is in a hurry, read back
+
+
+def test_no_cross_sell_nudge_without_candidate(con):
+    t = tools_for(con, "R002")                          # "No clear opportunity"
+    t.s.cart["P001"] = 1
+    assert t.get_order_summary()["ok"]
+
+
+def test_exit_stages(con):
+    t = tools_for(con, "R002")
+    t.schedule_callback("kal shaam 6 baje", "busy")
+    assert t.stage() == "CALLBACK"
+    t = tools_for(con, "R002")
+    t.end_call("no_order")
+    assert t.stage() == "NO_ORDER"
+
+
+def test_call_state_lists_pending_items(con):
+    t = tools_for(con, _livon_retailer(con))
+    t.s.recommended = ["P001"]
+    t.log_complaint("last order had a leaking bottle")
+    st = t.get_call_state()
+    assert st["ok"] and st["stage"] == "REPLENISH"
+    assert any("complaint" in p for p in st["pending"])
+    assert any("Recommended item not discussed" in p for p in st["pending"])
+    t.s.cart["P001"] = 1
+    st = t.get_call_state()
+    assert st["cross_sell_candidate"] and any("Cross-sell not offered" in p for p in st["pending"])
+    assert any("not been read back" in p for p in st["pending"])
+
+
+def test_complaint_and_escalation_return_call_state(con):
+    t = tools_for(con, "R002")
+    t.s.cart["P001"] = 1
+    r = t.log_complaint("wrong item last time")
+    assert r["call_state"]["stage"] == "REPLENISH" and r["call_state"]["pending"]
+    assert t.escalate_to_human("delivery date")["call_state"]["stage"] == "REPLENISH"
+
+
+def test_cross_sell_is_not_a_recommended_or_regular_item(con):
+    t = tools_for(con, "R004")                       # Livon Serum 50 ml is a top reorder item for R004
+    cand = t._cross_sell_candidate()
+    assert cand["sku_id"] not in t.s.recommended
+    t.s.cart[t.s.recommended[0]] = 5
+    assert t._cross_sell_candidate()["sku_id"] == cand["sku_id"]      # stable through the call

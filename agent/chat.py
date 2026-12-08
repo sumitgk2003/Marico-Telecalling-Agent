@@ -78,7 +78,7 @@ def main():
         print(f"{BOLD}Agent:{RESET} {agent.send(text)}")
 
     if not agent.ended:
-        tools.end_call("no_order")
+        tools.close_call("no_order")
     print(f"\n{BOLD}Outcome:{RESET} {tools.s.outcome}  order: {tools.s.order_id or '-'}")
     if tools.s.order_id:
         print(f"{DIM}orders/{tools.s.order_id}.json written{RESET}")

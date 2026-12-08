@@ -113,6 +113,10 @@ TOOL_DECLARATIONS = [
                     "with retailer_confirmed=true only after they clearly confirm.",
      "parameters": _obj({"reason": {"type": "string", "description": "Why, in a few words."},
                          "retailer_confirmed": {"type": "boolean"}})},
+    {"name": "get_call_state",
+     "description": "Where the call stands: stage, cart, cross-sell status and open items. Call it after a "
+                    "complaint, an escalation or a language switch, before you continue.",
+     "parameters": _obj({})},
     {"name": "end_call",
      "description": "Close the call. Always call this once the conversation is over.",
      "parameters": _obj({"outcome": {"type": "string", "enum": [
@@ -278,18 +282,27 @@ class SalesAgent:
         self.history = contents + [_model_content(resp)]
         return resp
 
+    def _state_note(self) -> str:
+        """After a language switch: where the call stands, inline (no extra get_call_state round trip)."""
+        if not self.tools.s.identity_verified:
+            return ""
+        st = self.tools.get_call_state()
+        pending = " ".join(st.get("pending", []))
+        return f" Call stage: {st.get('stage')}. {pending}".rstrip()
+
     def _language_note(self, text: str, preferred: str) -> str | None:
         """Track a mid-call switch to English (Chrome writes it in Devanagari on hi-IN/mr-IN) and back."""
         if text == CALL_CONNECTED or preferred == "English":
             return None
         if is_english(text):
-            self.current_language = "English"
+            switched, self.current_language = self.current_language != "English", "English"
             return ("(The retailer is now speaking English; speech recognition wrote it in Indian script. "
-                    "Reply in simple Indian English, Latin letters, until they switch back. Keep the cart.)")
+                    "Reply in simple Indian English, Latin letters, until they switch back. Keep the cart."
+                    + (self._state_note() if switched else "") + ")")
         if self.current_language == "English" and is_indic(text):
             self.current_language = preferred
             return (f"(The retailer switched back to {preferred}. Reply in {preferred} again"
-                    f"{'' if preferred == 'Hindi' else ', not Hindi'}.)")
+                    f"{'' if preferred == 'Hindi' else ', not Hindi'}." + self._state_note() + ")")
         if self.current_language == "English":
             return "(The retailer is speaking English. Keep replying in simple Indian English.)"
         return None

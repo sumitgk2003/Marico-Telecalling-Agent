@@ -64,6 +64,11 @@
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   tfoot td { font-weight: 600; border-bottom: 0; }
   .empty { color: var(--muted); font-size: 13px; }
+  #stages { display: flex; flex-wrap: wrap; gap: 4px; }
+  .stage { font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .stage.done { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+  .stage.now { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+  .stage.exit { background: var(--warn-soft); color: var(--warn); border-color: transparent; font-weight: 600; }
   pre { margin: 0; font: 11.5px/1.4 ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; background: var(--bg); padding: 8px; border-radius: 6px; max-height: 260px; overflow: auto; }
   .ev { font-size: 12.5px; padding: 5px 0; border-bottom: 1px solid var(--line); }
   .ev b { font-weight: 600; }
@@ -135,7 +140,9 @@
 
       <div class="col">
         <div class="panel">
-          <h2>Order (cart)</h2>
+          <h2>Call stage</h2>
+          <div id="stages"></div>
+          <h2 style="margin-top:12px">Order (cart)</h2>
           <div id="cart" class="empty">Empty</div>
         </div>
         <div class="panel">

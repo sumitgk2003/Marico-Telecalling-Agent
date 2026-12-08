@@ -69,9 +69,15 @@ _STOCK_HINTS = re.compile(
     r"\d|parachute|saffola|livon|set ?wet|nihar|oats|serum|litre|liter|bottle|piece|"
     r"पॅराशूट|पैराशूट|पेराशूट|सफोला|सफ़ोला|लिवॉन|लिव्हॉन|लिवोन|सेट वेट|निहार|ओट्स|सीरम|"
     r"लिटर|लीटर|बॉटल|बोतल|बाटली|पीस|डबा|डबे|"
-    r"\b(?:ek|do|teen|char|paanch|das|bees|pachaas|pandrah|baarah|terah|chhe|saat|aath|nau|gyarah|solah|pachchis|tees|chalis|sau)\b|"
-    r"(?:^|\s)(?:एक|दोन|दो|तीन|चार|पाच|पांच|सहा|छह|सात|आठ|नऊ|नौ|दहा|दस|अकरा|ग्यारह|बारा|बारह|तेरा|तेरह|चौदा|चौदह|पंधरा|पंद्रह|सोळा|सोलह|वीस|बीस|पंचवीस|पच्चीस|तीस|चाळीस|चालीस|पन्नास|पचास|शंभर|सौ)(?=[\s,.?!]|$)",
+    # not ek/do/एक/दो: "kar do", "de do", "ek second" are not quantities
+    r"\b(?:teen|char|paanch|das|bees|pachaas|pandrah|baarah|terah|chhe|saat|aath|nau|gyarah|solah|pachchis|tees|chalis|sau)\b|"
+    r"(?:^|\s)(?:दोन|तीन|चार|पाच|पांच|सहा|छह|सात|आठ|नऊ|नौ|दहा|दस|अकरा|ग्यारह|बारा|बारह|तेरा|तेरह|चौदा|चौदह|पंधरा|पंद्रह|सोळा|सोलह|वीस|बीस|पंचवीस|पच्चीस|तीस|चाळीस|चालीस|पन्नास|पचास|शंभर|सौ)(?=[\s,.?!]|$)",
     re.IGNORECASE)
+
+
+_COMPLAINT_HINTS = re.compile(
+    r"leak|kharab|galat|toot|tut[ai]|damage|broken|wrong|complain|shikayat|problem|expired|expiry|"
+    r"लीक|खराब|गलत|टूट|तुट|फुट|शिकायत|तक्रार|चुकीच|प्रॉब्लेम|प्रोब्लेम|समस्या|एक्सपायर", re.IGNORECASE)
 
 
 def topic_for(tool_events: list[tuple[str, dict, dict]], retailer_text: str = "") -> str:
@@ -84,6 +90,8 @@ def topic_for(tool_events: list[tuple[str, dict, dict]], retailer_text: str = ""
     for topic in TOPIC_RANK:
         if topic in found:
             return topic
+    if not tool_events and _COMPLAINT_HINTS.search(retailer_text or ""):
+        return "complaint"                       # "ek bottle leak thi": not a stock question
     if not tool_events and _STOCK_HINTS.search(retailer_text or ""):
         return "stock"
     return "hold"

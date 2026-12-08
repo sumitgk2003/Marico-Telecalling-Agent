@@ -17,6 +17,7 @@ def tools_for(con, rid):
     assert t.start_call(rid)["ok"]
     t.s.last_retailer_text = "haan ji, main hi hoon"
     assert t.verify_identity(True)["ok"]
+    t.s.recs_nudged = True      # these tests don't speak the recommendations; the nudge has its own test
     return t
 
 
@@ -402,3 +403,35 @@ def test_declined_cross_sell_returns_the_read_back(con):
     assert r["order_summary"]["lines"][0]["sku_id"] == "P001" and t.stage() == "READ_BACK"
     t.heard("haan confirm karo")
     assert t.confirm_order(True)["ok"]                      # no separate get_order_summary needed
+
+
+# ---------------- R009 call review (Dec 8) ----------------
+def test_range_or_misheard_piece_is_asked(con):
+    t = tools_for(con, "R009")
+    t.heard("[Your previous reply was NOT heard] पंधरा-वीस पाहिजे")     # retailer said "पंधरा पीस"
+    r = t.set_item_quantity("P016", 20)
+    assert r["error"] == "quantity_range" and r["options"] == [15, 20] and "P016" not in t.s.cart
+    t.heard("पंधरा")
+    assert t.set_item_quantity("P016", 15)["ok"]
+    t.heard("10 se 15 bhej do")
+    assert t.set_item_quantity("P016", 10)["error"] == "quantity_range"
+    t.heard("bhej do 15 piece")                                         # "do" is not a number here
+    assert t.set_item_quantity("P016", 15)["ok"]
+
+
+def test_read_back_refused_once_when_a_recommendation_was_never_offered(con):
+    t = tools_for(con, "R009")
+    t.s.recs_nudged = False
+    first, second = t.s.recommended
+    t.s.agent_said += f"{t._product(first)['Product_Name']} ke 5 piece bhej doon?\n"
+    t.s.cart[first] = 5
+    r = t.get_order_summary()
+    assert r["error"] == "recommendation_pending" and r["sku_id"] == second
+    assert t._product(second)["Product_Name"] in r["agent_instruction"]
+    assert t.get_order_summary()["ok"]                                  # once only
+
+
+def test_stt_water_after_number_is_bottle():
+    from agent.language import fix_stt
+    assert fix_stt("पाच लिटरच्या दहा वॉटर") == "पाच लिटरच्या दहा बॉटल"
+    assert fix_stt("मला वॉटर नको") == "मला वॉटर नको"

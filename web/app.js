@@ -86,7 +86,7 @@ function renderCart(c) {
 }
 const EV_TAG = { complaint: "bad", escalation: "bad", wrong_person: "bad", do_not_call: "bad", oms_push_failed: "bad",
   callback: "warn", discount_request: "warn", order_confirmed: "good", oms_push: "good", cross_sell: "", market_insight: "warn" };
-const EV_HIDE = new Set(["cart_set", "cart_remove"]);
+const EV_HIDE = new Set(["cart_set", "cart_remove", "tool", "turn", "stage", "filler"]);
 function renderEvents(events) {
   const shown = (events || []).filter((e) => !EV_HIDE.has(e.type));
   if (!shown.length) { $("events").className = "empty"; $("events").textContent = "None"; return; }

@@ -16,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 
 from .data import ROOT, connect
+from .language import spoken_ranges
+from .matching import match_products
 
 ORDERS_DIR = ROOT / "orders"
 
@@ -106,6 +108,7 @@ class CallSession:
     summary_version_read: int = -1
     cross_sell_offered: bool = False
     cross_sell_nudged: bool = False              # read-back refused once because the cross-sell was skipped
+    recs_nudged: bool = False                    # ... because a recommended item was never mentioned
     recommended: list = field(default_factory=list)   # sku_ids recommended at verify_identity
     pack: dict = field(default_factory=dict)     # call pack loaded before dialling (history + catalogue)
     order_id: str | None = None
@@ -449,32 +452,28 @@ class SalesTools:
 
     # ---------------- catalogue ----------------
     def search_products(self, query: str):
-        """Fuzzy product lookup. Returns ALL matching SKUs so the agent can disambiguate."""
-        q = query.lower()
-        toks = [t for t in re.findall(r"[a-z0-9]+", q) if t not in {"ka", "ki", "ke", "the", "of"}]
+        """Product lookup by spoken name in any script, with misspellings and spoken sizes (§7.4, see
+        agent/matching.py). Returns ALL remaining candidates so the agent can disambiguate (CS12)."""
         rows = self._q("SELECT * FROM products")
-        scored = []
-        for p in rows:
-            hay = f"{p['Brand']} {p['Product_Name']} {p['Pack_Size']} {p['Category']}".lower()
-            hits = sum(1 for t in toks if t in hay)
-            if hits:
-                scored.append((hits, p))
-        if not scored:
-            return {"ok": True, "matches": [], "agent_instruction": "No product matched; ask the retailer to rephrase."}
-        best = max(h for h, _ in scored)
+        m = match_products(query, rows)
+        if not m.skus:
+            return {"ok": True, "matches": [], "agent_instruction": "No product matched; ask the retailer to "
+                                                                    "say the brand and pack size again."}
+        by_id = {p["SKU_ID"]: p for p in rows}
         out = []
-        for h, p in scored:
-            if h == best:
-                st = self._stock(p["SKU_ID"]) if self.s.retailer else None
-                out.append({"sku_id": p["SKU_ID"], "product": p["Product_Name"], "pack_size": p["Pack_Size"],
-                            "price_inr": p["Distributor_Billing_Price_INR"], "mrp_inr": p["MRP_INR"],
-                            "selling_unit": p["Selling_Unit"],
-                            "available_units": st["Available_Stock_Units"] if st else None})
-                if st and st["Available_Stock_Units"] == 0:
-                    out[-1]["out_of_stock"] = True
-                    out[-1]["alternatives"] = self._alternatives(p["SKU_ID"])
+        for p in (by_id[s] for s in m.skus):
+            st = self._stock(p["SKU_ID"]) if self.s.retailer else None
+            out.append({"sku_id": p["SKU_ID"], "product": p["Product_Name"], "pack_size": p["Pack_Size"],
+                        "price_inr": p["Distributor_Billing_Price_INR"], "mrp_inr": p["MRP_INR"],
+                        "selling_unit": p["Selling_Unit"],
+                        "available_units": st["Available_Stock_Units"] if st else None})
+            if st and st["Available_Stock_Units"] == 0:
+                out[-1]["out_of_stock"] = True
+                out[-1]["alternatives"] = self._alternatives(p["SKU_ID"])
         res = {"ok": True, "matches": out}
-        if len(out) > 1:
+        if m.note:
+            res["agent_instruction"] = m.note
+        elif len(out) > 1:
             res["agent_instruction"] = "Several SKUs match. Ask which pack size/variant before adding."
         elif out and out[0].get("out_of_stock"):
             res["agent_instruction"] = ("Out of stock at their distributor. Say so plainly and offer at most the "
@@ -495,10 +494,12 @@ class SalesTools:
             return None, {"ok": False, "error": "product_not_found",
                           "agent_instruction": f"No product matches '{product}'. Ask the retailer to say the "
                                                "brand and pack size again."}
+        found = self.search_products(product)
         return None, {"ok": False, "error": "ambiguous_product",
                       "matches": [{k: m[k] for k in ("sku_id", "product", "pack_size", "available_units")}
                                   for m in matches],
-                      "agent_instruction": "Several products match. Ask which one (variant / pack size), "
+                      "agent_instruction": (found.get("agent_instruction", "") + " " if len(matches) else "")
+                                           + "Several products match. Ask which one (variant / pack size), "
                                            "then call set_item_quantity again with its sku_id. Nothing was added."}
 
     def set_item_quantity(self, product: str, quantity: float, unit: str = "piece",
@@ -511,6 +512,16 @@ class SalesTools:
         if err:
             return err
         sku = p["SKU_ID"]
+        for a, b in spoken_ranges(self.s.last_retailer_text):
+            if quantity in (a, b):
+                # "पंधरा-वीस" (15-20): a range, or Chrome writing "पंधरा पीस" (15 pieces) as "पंधरा वीस"
+                # (R009, Dec 8: agent picked 20 when the retailer had said 15 pieces). Never pick.
+                self._log("range_check", {"heard": self.s.last_retailer_text, "options": [a, b]})
+                return {"ok": False, "error": "quantity_range", "options": [a, b],
+                        "agent_instruction": f"Nothing was added. The retailer's words \"{self.s.last_retailer_text}\" "
+                                             f"contain two numbers, {a} and {b}: either a range, or speech "
+                                             f"recognition heard 'piece/पीस' as '{b}'. Ask which one, saying both "
+                                             f"numbers (e.g. '{a} piece ki {b}?'), then set the number they say."}
         u = UNIT_ALIASES.get(unit.strip().lower())
         if u is None:
             return {"ok": False, "error": "unknown_unit",
@@ -602,6 +613,20 @@ class SalesTools:
         c = self.view_cart()
         if not c["lines"]:
             return {"ok": False, "error": "empty_cart"}
+        missed = [self._product(s) for s in self.s.recommended
+                  if s not in self.s.cart and not self._agent_mentioned(self._product(s)["Product_Name"])]
+        if missed and not self.s.recs_nudged:
+            # R009, Dec 8: the second recommendation (Parachute Hair Cream, 11 last time) was never offered;
+            # the agent asked a generic "anything else?" and went to the read-back. Asked once.
+            self.s.recs_nudged = True
+            p = missed[0]
+            last = next((h["last_order_units"] for h in self.s.pack.get("purchase_history", [])
+                         if h["sku_id"] == p["SKU_ID"]), None)
+            return {"ok": False, "error": "recommendation_pending", "sku_id": p["SKU_ID"],
+                    "agent_instruction": f"Before the read-back, offer the other recommended item once, by name: "
+                                         f"{p['Product_Name']} {p['Pack_Size']}"
+                                         + (f" (last time {last} pieces)" if last else "")
+                                         + ". One short question. If they decline, call get_order_summary."}
         cand = self._cross_sell_candidate() if self.s.retailer else None
         if cand and not self.s.cross_sell_offered and not self.s.cross_sell_nudged:
             # Seen Dec 8 (R008 replay): agent went from the replenishment straight to "anything else?" and the

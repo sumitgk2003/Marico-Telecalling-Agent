@@ -6,6 +6,7 @@ Gemini Live (voice) session later.
 from __future__ import annotations
 
 import json
+import re
 import logging
 import os
 import threading
@@ -20,7 +21,7 @@ from google.genai import errors, types
 
 from .data import ROOT
 from .prompts import CALL_CONNECTED, build_system_prompt
-from .language import is_english, is_indic
+from .language import is_english, is_indic, fix_stt
 from .tools import LLM_TOOLS, SalesTools
 
 load_dotenv(ROOT / ".env")
@@ -146,6 +147,16 @@ def function_declarations() -> list[types.FunctionDeclaration]:
 
 def run_tool(tools: SalesTools, name: str, args: dict) -> dict:
     """Execute one LLM tool call. Never raises: errors go back to the model as data."""
+    result = _run_tool(tools, name, args)
+    try:                                    # every tool call is logged for agent/metrics.py
+        tools._log("tool", {"name": name, "args": args, "ok": bool(result.get("ok")),
+                            "error": result.get("error")})
+    except Exception:
+        pass
+    return result
+
+
+def _run_tool(tools: SalesTools, name: str, args: dict) -> dict:
     if name not in LLM_TOOLS:
         return {"ok": False, "error": "unknown_tool"}
     try:
@@ -308,7 +319,19 @@ class SalesAgent:
         return None
 
     def send(self, retailer_text: str) -> str:
-        """Send what the retailer said; run tool calls until the model replies with speech."""
+        """Send what the retailer said; run tool calls until the model replies with speech. Each turn is
+        logged (`turn` event) for agent/metrics.py."""
+        t0, q0 = time.monotonic(), QUOTA_STATS["requests"]
+        if retailer_text != CALL_CONNECTED:
+            retailer_text = fix_stt(retailer_text)
+        reply = self._send(retailer_text)
+        said = "" if retailer_text == CALL_CONNECTED else re.sub(r"\[[^\]]*\]\s*", "", retailer_text).strip()
+        self.tools._log("turn", {"retailer": said,
+                                 "agent": reply, "ms": int((time.monotonic() - t0) * 1000),
+                                 "requests": QUOTA_STATS["requests"] - q0, "language": self.current_language})
+        return reply
+
+    def _send(self, retailer_text: str) -> str:
         if retailer_text != CALL_CONNECTED:
             self.tools.heard(retailer_text)
         parts = [types.Part(text=retailer_text)]

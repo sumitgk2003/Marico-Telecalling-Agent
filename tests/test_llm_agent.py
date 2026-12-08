@@ -82,6 +82,7 @@ def test_full_order_through_agent_loop(tools):
         "Dhanyavaad!",
     ])
     assert agent.send("haan main hi hoon") == "Namaste ji!"
+    tools.s.recs_nudged = True              # the recommended items are not spoken in this script
     assert agent.send("10 parachute... nahi 15 kar do") == "Parachute 15 piece, theek hai?"
     assert agent.send("haan confirm") == "Dhanyavaad!"
     assert agent.ended and tools.s.order_id and tools.s.cart == {"P002": 15}

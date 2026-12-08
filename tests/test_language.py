@@ -21,6 +21,7 @@ def test_english_detected(text):
 @pytest.mark.parametrize("text", [
     "मला पंधरा पाहिजे आहेत", "haan 9 bhej do", "ओके", "ठीक है ऑर्डर कर दो", "हाँ जी मैं ही हूँ",
     "mujhe 10 piece chahiye", "नमस्कार", "", "[You were interrupted] ओके",
+    "ऑर्डर कॅन्सल करा", "ऑर्डर कैंसल कर दो", "प्लीज ऑर्डर भेज दो",   # code-mixed, not English
     "नो", "ओके हेलो", "आई", "ओके ऑर्डर", "दस बॉक्स भेज दो", "मी बोलतोय", "स्टॉक में है क्या",
 ])
 def test_not_english(text):

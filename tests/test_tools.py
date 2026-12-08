@@ -50,8 +50,8 @@ def test_quantity_change_sets_not_adds(con):  # CS04
     sku = "P001"
     avail = t._stock(sku)["Available_Stock_Units"]
     if avail >= 15:
-        t.set_item_quantity(sku, 10)
-        t.set_item_quantity(sku, 15)
+        t.set_item_quantity(sku, 10, confirmed_unusual=True)
+        t.set_item_quantity(sku, 15, confirmed_unusual=True)
         assert t.s.cart[sku] == 15
 
 
@@ -64,9 +64,9 @@ def test_box_needs_clarification(con):  # CS07
 def test_litres_convert_for_1l_pack(con):
     t = tools_for(con, "R002")
     avail = t._stock("P006")["Available_Stock_Units"]
-    r = t.set_item_quantity("P006", min(avail, 10), "litre")
-    if avail:
-        assert r["ok"] and t.s.cart["P006"] == min(avail, 10)
+    r = t.set_item_quantity("P006", 3, "litre")            # only 1 L bottles make 3 litres
+    if avail >= 3:
+        assert r["ok"] and t.s.cart["P006"] == 3
 
 
 def test_ambiguous_parachute_small(con):  # CS12
@@ -88,7 +88,7 @@ def test_out_of_stock_rejected_with_alternative(con):  # CS03
 def test_exceeds_stock(con):  # CS13
     t = tools_for(con, "R002")
     avail = t._stock("P001")["Available_Stock_Units"]
-    r = t.set_item_quantity("P001", avail + 1)
+    r = t.set_item_quantity("P001", avail + 1, confirmed_unusual=True)
     assert r["error"] == "exceeds_stock" and r["available_units"] == avail
 
 
@@ -140,7 +140,7 @@ def test_search_flags_oos_with_same_category_alternatives(con):  # CS03
 
 def test_set_item_by_spoken_name(con):  # one call per item: voice model can't chain search -> set
     t = tools_for(con, "R002")
-    assert t.set_item_quantity("Parachute 500 ml", 12)["ok"] and t.s.cart == {"P001": 12}
+    assert t.set_item_quantity("Parachute 500 ml", 6)["ok"] and t.s.cart == {"P001": 6}
     r = t.set_item_quantity("Parachute 200 ml", 5)               # CS12: 3 variants, never guess
     assert r["error"] == "ambiguous_product" and len(r["matches"]) > 1 and "P002" not in t.s.cart
     assert t.set_item_quantity("Parachute Aloe Vera 200 ml", 5)["ok"] and t.s.cart["P005"] == 5
@@ -226,5 +226,43 @@ def test_escalation_keeps_call_going(con):  # open question -> rep follows up, o
 def test_exceeds_stock_makes_no_restock_promise(con):  # CS13
     t = tools_for(con, "R002")
     avail = t._stock("P001")["Available_Stock_Units"]
-    r = t.set_item_quantity("P001", avail + 1)
+    r = t.set_item_quantity("P001", avail + 1, confirmed_unusual=True)
     assert "never promise" in r["agent_instruction"] and "follow up on the rest" not in r["agent_instruction"]
+
+
+def test_litres_matching_two_pack_sizes_are_asked_not_guessed(con):  # R008 Dec 8: 2 x 5 L became 5 x 1 L
+    t = tools_for(con, "R008")
+    r = t.set_item_quantity("P006", 5, "litre")
+    assert r["error"] == "ambiguous_pack" and not t.s.cart
+    assert {(o["sku_id"], o["packs"]) for o in r["options"]} == {("P006", 5), ("P007", 1)}
+    assert t.set_item_quantity("P007", 2, "piece")["ok"] and t.s.cart == {"P007": 2}   # "do 5 litre ke can"
+
+
+def test_unusual_quantity_needs_confirmation(con):  # 7.3: pachaas (50) heard, usual is 8
+    t = tools_for(con, "R008")
+    usual, limit = t._usual_units("P006")
+    r = t.set_item_quantity("P006", 50)
+    assert r["error"] == "unusual_quantity" and r["usual_units"] == usual and not t.s.cart
+    assert "50" in r["agent_instruction"]
+    assert any(e["type"] == "unusual_quantity_check" for e in t.s.events)
+    r = t.set_item_quantity("P006", 50, confirmed_unusual=True)
+    assert r["error"] == "exceeds_stock"              # confirmed: now the normal stock rules apply
+    assert t.set_item_quantity("P006", usual + 2)["ok"]   # close to usual: straight in
+
+
+def test_cancel_whole_order_asks_once_and_is_recorded(con):  # R008 Dec 8: one "cancel" wiped the cart
+    t = tools_for(con, "R008")
+    t.set_item_quantity("P006", 5)
+    t.set_item_quantity("P003", 3)
+    t.heard("ऑर्डर कॅन्सल करा")
+    assert t.set_item_quantity("P006", 0)["ok"]                 # removing one item is fine
+    r = t.set_item_quantity("P003", 0)                          # ...but not emptying the order this way
+    assert r["error"] == "use_cancel_order" and t.s.cart == {"P003": 3}
+    r = t.cancel_order("price", retailer_confirmed=True)        # not asked yet -> must ask first
+    assert r["error"] == "confirm_cancel" and t.s.cart
+    t.heard("हो, रद्द करा")
+    r = t.cancel_order("discount refused", retailer_confirmed=True)
+    assert r["ok"] and not t.s.cart and "new order" in r["agent_instruction"]
+    ev = [e for e in t.s.events if e["type"] == "order_cancelled"][0]
+    assert ev["value_inr"] == r["cancelled_value_inr"] > 0 and ev["reason"] == "discount refused"
+    assert t.end_call("order_cancelled")["outcome"] == "order_cancelled"

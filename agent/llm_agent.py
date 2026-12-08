@@ -63,7 +63,10 @@ TOOL_DECLARATIONS = [
                                                       "(e.g. 'Parachute 500 ml')."},
          "quantity": {"type": "number", "description": "The number the retailer said."},
          "unit": {"type": "string", "description": "Unit as said: piece, bottle, pack, dozen, litre, kg, "
-                                                   "box, carton, peti, etc. Default piece."}},
+                                                   "box, carton, peti, etc. Default piece."},
+         "confirmed_unusual": {"type": "boolean", "description": "true only after the tool returned "
+                                                                 "unusual_quantity and the retailer confirmed "
+                                                                 "the number."}},
          ["product", "quantity"])},
     {"name": "view_cart",
      "description": "Current order lines and total value. Use for your own reference.",
@@ -104,10 +107,17 @@ TOOL_DECLARATIONS = [
     {"name": "log_market_insight",
      "description": "Record market information the retailer shares, e.g. competitor offers or demand changes.",
      "parameters": _obj({"insight": {"type": "string"}}, ["insight"])},
+    {"name": "cancel_order",
+     "description": "The retailer wants to cancel the whole order. Never empty the order by setting items "
+                    "to 0 one by one. First call: the tool tells you to check once and ask why; call again "
+                    "with retailer_confirmed=true only after they clearly confirm.",
+     "parameters": _obj({"reason": {"type": "string", "description": "Why, in a few words."},
+                         "retailer_confirmed": {"type": "boolean"}})},
     {"name": "end_call",
      "description": "Close the call. Always call this once the conversation is over.",
      "parameters": _obj({"outcome": {"type": "string", "enum": [
-         "order_placed", "no_order", "callback", "escalated", "wrong_person", "do_not_call"]}},
+         "order_placed", "no_order", "order_cancelled", "callback", "escalated", "wrong_person",
+         "do_not_call"]}},
          ["outcome"])},
 ]
 assert [d["name"] for d in TOOL_DECLARATIONS] == LLM_TOOLS, "declarations out of sync with LLM_TOOLS"
@@ -287,7 +297,7 @@ class SalesAgent:
     def send(self, retailer_text: str) -> str:
         """Send what the retailer said; run tool calls until the model replies with speech."""
         if retailer_text != CALL_CONNECTED:
-            self.tools.s.last_retailer_text = retailer_text
+            self.tools.heard(retailer_text)
         parts = [types.Part(text=retailer_text)]
         lang = self.tools.s.retailer["Preferred_Language"]
         note = self._language_note(retailer_text, lang)

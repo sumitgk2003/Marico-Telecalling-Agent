@@ -33,7 +33,7 @@ from google import genai
 from google.genai import types
 
 from .data import ROOT, build_db, connect
-from .fillers import FillerBank, FillerPolicy, run_with_filler
+from .fillers import FillerBank, FillerPolicy, run_with_filler, topic_for
 from .llm_agent import (DEFAULT_MODEL, QUOTA_STATS, SalesAgent, function_declarations, is_daily_quota_error,
                         run_tool)
 from .prompts import CALL_CONNECTED, build_system_prompt
@@ -202,7 +202,7 @@ async def run_voice(call: Call):
                         await call.emit(type="transcript", role="retailer", text=data["text"], final=True)
                         state["last_user_audio"] = time.monotonic()
                         state["awaiting_first_audio"] = True
-                        call.tools.s.last_retailer_text = data["text"]
+                        call.tools.heard(data["text"])
                         await session.send_realtime_input(text=data["text"])
 
         async def downlink():
@@ -226,7 +226,7 @@ async def run_voice(call: Call):
                     if sc:
                         if sc.input_transcription and sc.input_transcription.text:
                             if state.get("new_retailer_turn", True):
-                                call.tools.s.last_retailer_text = ""
+                                call.tools.heard("")
                                 state["new_retailer_turn"] = False
                             call.tools.s.last_retailer_text += sc.input_transcription.text
                             await call.emit(type="transcript", role="retailer", text=sc.input_transcription.text)
@@ -395,6 +395,8 @@ class LiveTTS:
                         attempt + 1, nbytes, cut_early, spoken[:60])
             if nbytes > MIN_RETRY_SAFE_BYTES:   # the listener already heard a real part: don't repeat it
                 return first, spoken, nbytes / 48000
+            if nbytes and on_restart:            # drop the stalled fragment so it isn't glued to the retry
+                await on_restart(spoken)
         return first, spoken, nbytes / 48000
 
     async def _speak_once(self, text: str, on_audio, attempt: int = 0):
@@ -457,9 +459,12 @@ async def synth_line(text: str) -> bytes:
 
     async def keep(b):
         chunks.append(b)
+
+    async def restart(_spoken):                 # looped take: keep only the clean re-read
+        chunks.clear()
     tts = LiveTTS()
     try:
-        _, spoken, _ = await tts.speak(text, keep)
+        _, spoken, _ = await tts.speak(text, keep, on_restart=restart)
     finally:
         await tts.close()
     if tts_fidelity(text, spoken) < 0.5:
@@ -496,16 +501,19 @@ async def run_hybrid(call: Call):
             if kind == "text" and data.get("text", "").strip():
                 await inbox.put(data["text"].strip())
 
-    async def play_filler(kind: str | None = None):
-        """One short holding line while the agent thinks. Not part of the model history or the reply."""
-        if kind is None:
-            kind = FillerPolicy.kind([n for n, _, _ in list(events)])   # tools already run this turn
+    async def play_filler(retailer_text: str = "", still: bool = False):
+        """One short holding line about what is happening ("checking stock..."). Not part of the model
+        history or the reply."""
+        topic = topic_for(list(events), retailer_text)        # tools already run this turn (+ their results)
+        if still:
+            filler_policy.still_used()
+        else:
             filler_policy.used()
-        text, pcm = FILLERS.pick(agent.current_language, kind)
+        text, pcm = FILLERS.pick(agent.current_language, topic, filler_policy, still=still)
         await call.emit(type="filler", text=text, audio=pcm is not None)
         if pcm:
             await call.ws.send_bytes(pcm)
-        call.tools._log("filler", {"text": text, "cached_audio": pcm is not None})
+        call.tools._log("filler", {"text": text, "topic": topic, "still": still, "cached_audio": pcm is not None})
 
     async def respond(fn, *args):
         t0, q0 = time.monotonic(), dict(QUOTA_STATS)
@@ -513,8 +521,9 @@ async def run_hybrid(call: Call):
         work = asyncio.ensure_future(asyncio.to_thread(fn, *args))
         filler_policy.new_turn()
         if fn != agent.open:                                 # never before the greeting
-            await run_with_filler(work, play_filler if filler_policy.allowed() else None,
-                                  lambda: play_filler("still"))
+            said = args[0] if args else ""
+            await run_with_filler(work, (lambda: play_filler(said)) if filler_policy.allowed() else None,
+                                  (lambda: play_filler(said, still=True)) if filler_policy.still_allowed() else None)
         reply = await work
         llm_ms = int((time.monotonic() - t0) * 1000)
         quota_wait_ms = int((QUOTA_STATS["wait_s"] - q0["wait_s"]) * 1000)

@@ -66,6 +66,12 @@ def is_english(text: str) -> bool:
     weak = sum(w in EN_WEAK for w in words)
     hinglish = sum(w in HINGLISH for w in words)
     english = strong + weak if strong else 0
+    # A real Hindi/Marathi word ("करा", "पाहिजे", "भेज") means code-mixing, not English: "ऑर्डर कॅन्सल करा"
+    # is Marathi (R008, Dec 8). Only a long, almost all-English sentence survives one native word.
+    native = sum(bool(re.search("[\u0900-\u0DFF]", w)) and w not in EN_IN_DEVANAGARI and w not in EN_WEAK
+                 and w not in NEUTRAL for w in words)
+    if native and not (english >= 4 and native * 4 <= english):
+        return False
     return strong >= 1 and english >= 2 and english / len(words) >= 0.5 and hinglish <= english / 3
 
 

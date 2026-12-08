@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import statistics
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -19,6 +20,8 @@ from .data import ROOT, connect
 ORDERS_DIR = ROOT / "orders"
 
 # Units the retailer may say. Pack-type units map 1:1 to sellable units.
+UNUSUAL_MIN_UNITS = 10      # quantities up to this never need a 'did you mean' check
+
 UNIT_ALIASES = {
     "piece": "piece", "pieces": "piece", "pc": "piece", "pcs": "piece",
     "unit": "piece", "units": "piece", "nag": "piece", "bottle": "piece",
@@ -93,6 +96,8 @@ class CallSession:
     cart: dict = field(default_factory=dict)          # sku_id -> qty units
     last_retailer_text: str = ""
     agent_said: str = ""                         # everything the agent has said (cross-sell check)
+    turn_cart_size: int = 0                      # cart lines when the retailer's current turn began
+    cancel_asked: bool = False                   # cancel_order asked "cancel the whole order?" once
     escalated: bool = False                      # set by the app each turn; checked by verify_identity
     cart_version: int = 0
     summary_version_read: int = -1
@@ -129,6 +134,24 @@ class SalesTools:
             (self.s.call_id, rid, event_type, json.dumps(details, ensure_ascii=False), _now()))
         self.con.commit()
         self.s.events.append({"type": event_type, **details})
+
+    def heard(self, text: str):
+        """The app calls this with each retailer utterance (before the agent acts on it)."""
+        self.s.last_retailer_text = text
+        self.s.turn_cart_size = len(self.s.cart)
+
+    def _usual_units(self, sku: str) -> tuple[int, int]:
+        """(usual units for this SKU, threshold above which a quantity must be confirmed)."""
+        h = self._q("SELECT * FROM purchase_history WHERE Retailer_ID=? AND SKU_ID=?",
+                    (self.s.retailer["Retailer_ID"], sku))
+        if h:
+            usual = h[0]["Last_Order_Quantity_Units"]
+            return usual, max(3 * h[0]["Average_Monthly_Quantity_Units"], 3 * usual, UNUSUAL_MIN_UNITS)
+        lines = [r["Last_Order_Quantity_Units"] for r in self._q(
+            "SELECT Last_Order_Quantity_Units FROM purchase_history WHERE Retailer_ID=?",
+            (self.s.retailer["Retailer_ID"],))]
+        usual = round(statistics.median(lines)) if lines else UNUSUAL_MIN_UNITS
+        return usual, max(3 * usual, UNUSUAL_MIN_UNITS)
 
     def _need_retailer(self):
         if not self.s.retailer:
@@ -352,7 +375,8 @@ class SalesTools:
                       "agent_instruction": "Several products match. Ask which one (variant / pack size), "
                                            "then call set_item_quantity again with its sku_id. Nothing was added."}
 
-    def set_item_quantity(self, product: str, quantity: float, unit: str = "piece"):
+    def set_item_quantity(self, product: str, quantity: float, unit: str = "piece",
+                          confirmed_unusual: bool = False):
         """Set (not add) the quantity for a product (sku_id or spoken name). quantity=0 removes it."""
         err = self._need_retailer()
         if err:
@@ -378,6 +402,22 @@ class SalesTools:
             if base_u != u or not vol:
                 return {"ok": False, "error": "unit_mismatch",
                         "agent_instruction": f"{p['Product_Name']} is sold as {p['Pack_Size']} {p['Selling_Unit']}. Ask for number of packs."}
+            # "5 litre" of Saffola Gold = five 1 L bottles OR one 5 L can (R008, Dec 8: retailer meant two
+            # 5 L cans and got five 1 L). Several packs fit -> ask, never pick.
+            options = []
+            for sib in self._q("SELECT * FROM products WHERE Product_Name=?", (p["Product_Name"],)):
+                su, sv = _pack_volume(sib["Pack_Size"])
+                n = quantity / sv if su == u and sv else 0
+                if n >= 1 and abs(n - round(n)) < 1e-6:
+                    options.append({"sku_id": sib["SKU_ID"], "pack_size": sib["Pack_Size"], "packs": int(round(n)),
+                                    "price_inr": sib["Distributor_Billing_Price_INR"] * int(round(n))})
+            if len(options) > 1:
+                said = " or ".join(f"{o['packs']} x {o['pack_size']}" for o in options)
+                return {"ok": False, "error": "ambiguous_pack", "options": options,
+                        "agent_instruction": f"Nothing was added. {quantity:g} {unit} of {p['Product_Name']} could be "
+                                             f"{said}. Ask which they mean. If they mentioned a number of cans/"
+                                             f"bottles of one size (e.g. 'do 5 litre ke can'), use that pack's "
+                                             f"sku_id with that number and unit 'piece'."}
             units = quantity / vol
         else:
             units = quantity
@@ -388,12 +428,28 @@ class SalesTools:
         if units < 0:
             return {"ok": False, "error": "negative_quantity"}
         if units == 0:
+            if sku in self.s.cart and len(self.s.cart) == 1 and self.s.turn_cart_size >= 2:
+                # emptying a multi-item order item by item = cancelling it (R008: one "cancel" wiped ₹1,824)
+                return {"ok": False, "error": "use_cancel_order",
+                        "agent_instruction": "This would empty the whole order. Call cancel_order instead "
+                                             "(it asks the retailer once to be sure). The last item is still "
+                                             "in the order."}
             self.s.cart.pop(sku, None)
             self.s.cart_version += 1
             self._log("cart_remove", {"sku_id": sku})
             return {"ok": True, "removed": sku, "cart": self.view_cart()["lines"]}
         if units < p["MOQ_Units"]:
             return {"ok": False, "error": "below_moq", "moq_units": p["MOQ_Units"]}
+        usual, limit = self._usual_units(sku)
+        if units > limit and not confirmed_unusual:
+            # speech recognition mixes up numbers (pandrah/pachaas, saath/sattar): confirm before it counts
+            self._log("unusual_quantity_check", {"sku_id": sku, "requested_units": units, "usual_units": usual})
+            return {"ok": False, "error": "unusual_quantity", "requested_units": units, "usual_units": usual,
+                    "agent_instruction": f"Nothing was added. {units} is far above their usual {usual} for "
+                                         f"{p['Product_Name']} {p['Pack_Size']}. Confirm the number once, in "
+                                         f"words and digits, mentioning the usual (e.g. 'pachaas, yaani 50 "
+                                         f"piece? Aap usually {usual} lete hain'). If they confirm, call "
+                                         f"set_item_quantity again with confirmed_unusual=true."}
         st = self._stock(sku)
         avail = st["Available_Stock_Units"]
         if avail == 0:
@@ -513,6 +569,37 @@ class SalesTools:
         self._log("market_insight", {"insight": insight})
         return {"ok": True}
 
+    def cancel_order(self, reason: str = "", retailer_confirmed: bool = False):
+        """Cancel the whole order. First call asks the agent to check once; the second (after a clear yes)
+        clears the cart and records what was lost and why."""
+        err = self._need_retailer()
+        if err:
+            return err
+        if not self.s.cart:
+            return {"ok": False, "error": "empty_cart",
+                    "agent_instruction": "There is no order to cancel. Do not ask about a new order."}
+        if not (retailer_confirmed and self.s.cancel_asked):
+            self.s.cancel_asked = True
+            return {"ok": False, "error": "confirm_cancel", "cart": self.view_cart(),
+                    "agent_instruction": "Nothing was cancelled. Ask once, gently: cancel the WHOLE order? "
+                                         "And ask why (price, stock, timing, a problem?). Offer the simple "
+                                         "fix if there is one (change a quantity, a callback later). If they "
+                                         "still want to cancel, call cancel_order again with "
+                                         "retailer_confirmed=true and the reason."}
+        c = self.view_cart()
+        self._log("order_cancelled", {"lines": [{"sku_id": l["sku_id"], "units": l["quantity_units"]}
+                                                for l in c["lines"]],
+                                      "value_inr": c["total_value_inr"], "reason": reason})
+        self.s.cart.clear()
+        self.s.cart_version += 1
+        return {"ok": True, "cancelled_value_inr": c["total_value_inr"],
+                "agent_instruction": "Acknowledge the cancellation politely. Do NOT ask whether they want a "
+                                     "new order. If the reason was price/discount, say the sales rep will "
+                                     "follow up (escalate_to_human with the reason). Then ask once whether "
+                                     "a callback later would suit them, and wait for the answer. Only after "
+                                     "that say goodbye, and call end_call (outcome 'order_cancelled', or "
+                                     "'callback' after schedule_callback) in the SAME turn as the goodbye."}
+
     def end_call(self, outcome: str):
         if not self.s.outcome and self.s.escalated and outcome == "no_order":
             outcome = "escalated"           # nothing ordered, but a rep has something to follow up
@@ -525,4 +612,4 @@ class SalesTools:
 LLM_TOOLS = ["verify_identity", "get_recommendations", "search_products", "set_item_quantity",
              "view_cart", "get_order_summary", "confirm_order", "mark_cross_sell_offered",
              "schedule_callback", "log_complaint", "escalate_to_human", "request_discount",
-             "set_do_not_call", "log_market_insight", "end_call"]
+             "set_do_not_call", "log_market_insight", "cancel_order", "end_call"]

@@ -44,6 +44,18 @@ from .tools import SalesTools
 # 2.5 native-audio beat gemini-4-live on tool reliability (Dec 7 tests, see CLAUDE.md); both run on v1alpha.
 LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
 LIVE_VOICE = os.environ.get("GEMINI_LIVE_VOICE", "Kore")
+# Hybrid mode's voice (TTS only). gemini-4-live, Dec 8 on 8 real lines (Hindi/Marathi/English): first audio
+# 0.5-1.0 s (2.5 native-audio: 1.0-4.1 s), 8/8 word for word. As a full agent it was unreliable (Dec 7), but
+# here it only reads lines. If it cannot be reached, LiveTTS falls back to LIVE_MODEL.
+TTS_MODEL = os.environ.get("GEMINI_TTS_MODEL", "gemini-4-live")
+
+
+def live_setup(model: str) -> tuple[str, types.ThinkingConfig]:
+    """API version and thinking config per Live model: gemini-4 models are on v1beta and take a thinking
+    level (a thinking budget is refused with 1007); the 2.5 native-audio previews only work on v1alpha."""
+    if model.startswith("gemini-4"):
+        return "v1beta", types.ThinkingConfig(thinking_level="minimal")
+    return "v1alpha", types.ThinkingConfig(thinking_budget=0)
 VAD_SILENCE_MS = int(os.environ.get("VAD_SILENCE_MS", "800"))
 LIVE_THINKING_BUDGET = int(os.environ.get("LIVE_THINKING_BUDGET", "0"))
 PORT = int(os.environ.get("PORT", "8000"))
@@ -55,13 +67,16 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s
 app = FastAPI(title="Marico AI Telecalling Agent")
 app.mount("/static", StaticFiles(directory=WEB), name="static")
 OMS_RECEIVED: list[dict] = []          # what the mock distributor OMS has accepted
-FILLERS = FillerBank(LIVE_VOICE)       # cached "Ji, ek second" audio (§7.1), filled at startup
+# cached "Ji, ek second" audio (§7.1), filled at startup; one cache per voice model so fillers sound like Priya
+# (older voice's takes play until each line is re-recorded in the new voice)
+FILLERS = (FillerBank(LIVE_VOICE) if TTS_MODEL == LIVE_MODEL
+           else FillerBank(f"{LIVE_VOICE}@{TTS_MODEL}", fallback_voice=LIVE_VOICE))
 
 
 @app.on_event("startup")
 async def _cache_fillers():
     if FILLERS.missing() and os.environ.get("GEMINI_API_KEY"):
-        asyncio.create_task(FILLERS.fill(synth_line))
+        asyncio.create_task(FILLERS.fill(synth_line, gap=3.0))
 
 
 # ---------------------------------------------------------------- REST
@@ -338,7 +353,9 @@ TTS_FIRST_AUDIO_TIMEOUT = float(os.environ.get("TTS_FIRST_AUDIO_TIMEOUT", "6"))
 
 def is_looping(line_words: int, spoken_words: int, audio_s: float, audio_at_last_word: float) -> bool:
     """Voice stuck: audio keeps coming but the transcript stopped growing well before the end of the line."""
-    return audio_s - audio_at_last_word > LOOP_STALL_AUDIO_S and spoken_words < 0.5 * line_words
+    # gemini-4-live returns no transcript at all for ~20% of lines (23/116, Dec 8): silence from the
+    # transcript is then no evidence of a loop (a 3 s+ line was restarted and its start heard twice)
+    return 0 < spoken_words < 0.5 * line_words and audio_s - audio_at_last_word > LOOP_STALL_AUDIO_S
 
 
 def tts_fidelity(wanted: str, spoken: str) -> float:
@@ -346,7 +363,9 @@ def tts_fidelity(wanted: str, spoken: str) -> float:
     e.g. Devanagari for Hinglish words, digits vs words)."""
     import difflib
     import re
-    norm = lambda t: re.sub(r"[^\w\s]", " ", (t or "").lower()).split()
+    # gemini-4-live's transcript sometimes carries "<speaker:Priya>" or «»: not spoken, not part of the line
+    # (only tag-like ASCII markers: "<<line>>" from the wrapper is punctuation around the real words)
+    norm = lambda t: re.sub(r"[^\w\s]", " ", re.sub(r"</?[a-z_]+(?::[^<>]*)?/?>", " ", (t or "").lower())).split()
     if not spoken.strip():
         return 1.0                        # no transcript came back: nothing to compare
     return difflib.SequenceMatcher(None, norm(wanted), norm(spoken)).ratio()
@@ -356,19 +375,33 @@ class LiveTTS:
     """The Live native-audio model used only as a voice: one fresh session per line (a long session starts
     answering lines instead of reading them), always opened one line ahead so connect time is hidden."""
 
-    def __init__(self):
-        self.client = genai.Client(http_options={"api_version": "v1alpha"})
+    def __init__(self, model: str = TTS_MODEL, fallback: bool = True):
+        self.fallback = fallback        # off for cached fillers: never store the other voice under this one
+        self._use(model)
+        self._next: asyncio.Task | None = None
+
+    def _use(self, model: str):
+        version, thinking = live_setup(model)
+        self.model = model
+        self.client = genai.Client(http_options={"api_version": version})
         self.config = types.LiveConnectConfig(
             response_modalities=["AUDIO"], system_instruction=TTS_PROMPT, temperature=0.0,
             output_audio_transcription=types.AudioTranscriptionConfig(),   # to check what was really said
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
+            thinking_config=thinking,
             speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=LIVE_VOICE))))
-        self._next: asyncio.Task | None = None
 
     async def _open(self):
-        cm = self.client.aio.live.connect(model=LIVE_MODEL, config=self.config)
-        return cm, await cm.__aenter__(), time.monotonic()
+        try:
+            cm = self.client.aio.live.connect(model=self.model, config=self.config)
+            return cm, await cm.__aenter__(), time.monotonic()
+        except Exception as e:
+            if self.model == LIVE_MODEL or not self.fallback:
+                raise
+            log.warning("tts model %s unavailable (%s), falling back to %s", self.model, str(e)[:120], LIVE_MODEL)
+            self._use(LIVE_MODEL)
+            cm = self.client.aio.live.connect(model=self.model, config=self.config)
+            return cm, await cm.__aenter__(), time.monotonic()
 
     def prewarm(self):
         if self._next is None:
@@ -419,7 +452,7 @@ class LiveTTS:
             cm, session = await self._take()
             self.prewarm()
         else:
-            cm = self.client.aio.live.connect(model=LIVE_MODEL, config=self.config.model_copy(
+            cm = self.client.aio.live.connect(model=self.model, config=self.config.model_copy(
                 update={"temperature": temperature}))
             session = await cm.__aenter__()
         t0, first, spoken, nbytes, cut_early = time.monotonic(), None, "", 0, False
@@ -466,7 +499,7 @@ class LiveTTS:
 
 def quota_message(e) -> str:
     m = re.search(r"retry in ([\dhm.]+)", str(e))
-    return (f"Gemini free-tier daily limit reached for {DEFAULT_MODEL} (500 requests/day). "
+    return (f"Gemini free-tier daily limit reached for {DEFAULT_MODEL}. "
             f"{'Resets in about ' + m.group(1).split('.')[0] + '. ' if m else ''}"
             "Options: wait for the reset, or enable billing on the API key.")
 
@@ -480,7 +513,7 @@ async def synth_line(text: str) -> bytes:
 
     async def restart(_spoken):                 # looped take: keep only the clean re-read
         chunks.clear()
-    tts = LiveTTS()
+    tts = LiveTTS(fallback=False)
     try:
         _, spoken, _ = await tts.speak(text, keep, on_restart=restart)
     finally:
@@ -499,8 +532,8 @@ async def run_hybrid(call: Call):
     agent = SalesAgent(call.tools, model=DEFAULT_MODEL, on_tool=lambda n, a, r: events.append((n, a, r)))
     tts = LiveTTS()
     tts.prewarm()
-    if FILLERS.missing():                        # startup caching failed for some lines: try again quietly
-        asyncio.create_task(FILLERS.fill(synth_line))
+    if FILLERS.uncovered():                      # startup caching failed for some lines: try again quietly
+        asyncio.create_task(FILLERS.fill(synth_line, gap=3.0))
     inbox: asyncio.Queue = asyncio.Queue()
     speaking: dict = {"task": None, "interrupted": False}
 
@@ -613,7 +646,7 @@ async def run_hybrid(call: Call):
         await call.emit(type="agent_state", state="listening")
 
     async def conversation():
-        await call.emit(type="status", text=f"hybrid: browser STT → {DEFAULT_MODEL} → {LIVE_MODEL} voice")
+        await call.emit(type="status", text=f"hybrid: browser STT → {DEFAULT_MODEL} → {TTS_MODEL} voice")
         await respond(agent.open)
         while not agent.ended:
             parts = [await inbox.get()]

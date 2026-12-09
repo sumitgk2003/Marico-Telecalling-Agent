@@ -53,7 +53,7 @@ def audio_ok(line: str, pcm: bytes) -> bool:
 # (A filler per tool is the design of NVIDIA Nemotron VoiceChat, arXiv 2609.21967.)
 TOOL_TOPIC = {
     "set_item_quantity": "stock", "search_products": "stock",
-    "verify_identity": "history", "get_recommendations": "history",
+    "verify_identity": "history", "get_recommendations": "history", "suggest_products": "history",
     "get_order_summary": "summary", "view_cart": "summary",
     "confirm_order": "order", "log_complaint": "complaint", "schedule_callback": "callback",
     "request_discount": "request", "escalate_to_human": "request",
@@ -131,9 +131,12 @@ class FillerPolicy:
 class FillerBank:
     """Cached filler audio (24 kHz PCM16) per voice and line."""
 
-    def __init__(self, voice: str, cache_dir: Path = CACHE_DIR):
+    def __init__(self, voice: str, cache_dir: Path = CACHE_DIR, fallback_voice: str | None = None):
+        """`fallback_voice`: an older cache (e.g. the previous voice model) played until this voice has its
+        own take of a line; fill() then records the line in this voice."""
         self.dir = Path(cache_dir) / voice
         self.audio: dict[str, bytes] = {}
+        self.own: set[str] = set()
         self._filling = False
         for line in ALL_LINES:
             p = self._path(line)
@@ -141,14 +144,25 @@ class FillerBank:
                 pcm = p.read_bytes()
                 if audio_ok(line, pcm):
                     self.audio[line] = pcm
+                    self.own.add(line)
                 else:                                   # bad take cached by an older version: re-record it
                     log.warning("filler %r: cached audio %.1fs looks broken, dropping", line, len(pcm) / 48000)
                     p.unlink()
+        if fallback_voice:
+            for line in ALL_LINES:
+                p = Path(cache_dir) / fallback_voice / self._path(line).name
+                if line not in self.audio and p.exists() and audio_ok(line, p.read_bytes()):
+                    self.audio[line] = p.read_bytes()
 
     def _path(self, line: str) -> Path:
         return self.dir / (hashlib.sha1(line.encode()).hexdigest()[:16] + ".pcm")
 
     def missing(self) -> list[str]:
+        """Lines without a take in this voice (an older voice's take may still cover them)."""
+        return [l for l in ALL_LINES if l not in self.own]
+
+    def uncovered(self) -> list[str]:
+        """Lines with no audio at all (the browser voice would have to read them)."""
         return [l for l in ALL_LINES if l not in self.audio]
 
     def store(self, line: str, pcm: bytes) -> bool:
@@ -157,6 +171,7 @@ class FillerBank:
         self.dir.mkdir(parents=True, exist_ok=True)
         self._path(line).write_bytes(pcm)
         self.audio[line] = pcm
+        self.own.add(line)
         return True
 
     def pick(self, language: str, topic: str = "hold", policy: FillerPolicy | None = None,
@@ -169,8 +184,10 @@ class FillerBank:
         line = (policy or FillerPolicy()).choose(f"{language}:{key}", lines)
         return line, self.audio.get(line)
 
-    async def fill(self, synth: Callable[[str], Awaitable[bytes]], concurrency: int = 3):
-        """Generate audio for every uncached line (run once at server start; the Live voice has no daily cap)."""
+    async def fill(self, synth: Callable[[str], Awaitable[bytes]], concurrency: int = 1, gap: float = 0.0):
+        """Generate audio for every line this voice has no take of. gemini-4-live has a per-minute quota
+        (Dec 8: 165 lines at concurrency 3 hit it in ~30 s), so go one line at a time with a `gap`, and on a
+        quota error wait a minute."""
         sem = asyncio.Semaphore(concurrency)
 
         async def one(line):
@@ -179,11 +196,14 @@ class FillerBank:
                     try:
                         pcm = await synth(line)
                         if self.store(line, pcm):
+                            await asyncio.sleep(gap)
                             return
                         log.warning("filler %r: take %.1fs has an implausible length, retrying",
                                     line, len(pcm) / 48000)
                     except Exception as e:                 # browser voice covers a missing line
                         log.warning("filler %r: %r", line, e)
+                        if "quota" in str(e).lower():
+                            await asyncio.sleep(60)
                     await asyncio.sleep(2 * (attempt + 1))    # DNS/network blips came in bursts
         if self._filling:
             return

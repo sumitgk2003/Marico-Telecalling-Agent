@@ -39,7 +39,7 @@ CLARIFY_ERRORS = {"box_conversion_unknown", "ambiguous_product", "ambiguous_pack
                   "no_explicit_confirmation", "confirm_cancel", "below_moq", "unknown_unit", "unit_mismatch",
                   "non_integer_units", "cross_sell_not_offered", "callback_not_offered", "quantity_range",
                   "recommendation_pending", "no_clear_confirmation", "readback_interrupted",
-                  "unusual_not_confirmed"}
+                  "unusual_not_confirmed", "identity_unclear", "quantity_not_heard", "open_request_pending"}
 # Successful tool calls that move the order forward (end of a recovery).
 PROGRESS_TOOLS = {"set_item_quantity", "confirm_order", "cancel_order", "schedule_callback", "end_call",
                   "get_order_summary", "mark_cross_sell_offered"}

@@ -280,3 +280,53 @@ def test_fallback_lines_cover_every_language():
     assert set(SCRIPTS) <= set(FALLBACK)
     for lang, lines in FALLBACK.items():
         assert set(lines) == {"greet", "repeat", "bye"} and "{shop}" in lines["greet"], lang
+
+
+def test_model_specific_settings():
+    from agent.llm_agent import thinking_for
+    from agent.voice_server import live_setup
+    assert thinking_for("gemini-3.5-flash").thinking_level is not None     # 3.x flash thinks by default
+    assert thinking_for("gemini-3.5-flash-lite") is None
+    assert live_setup("gemini-4-live")[0] == "v1beta" and live_setup("gemini-4-live")[1].thinking_level
+    v, t = live_setup("gemini-2.5-flash-native-audio-preview-12-2025")
+    assert v == "v1alpha" and t.thinking_budget == 0
+
+
+def test_filler_bank_uses_old_voice_until_rerecorded(tmp_path):
+    from agent.fillers import ALL_LINES, FillerBank
+    line = ALL_LINES[0]
+    old = FillerBank("old", cache_dir=tmp_path)
+    pcm = b"\0" * int(48000 * 0.4 * len(line.split()))
+    assert old.store(line, pcm)
+    new = FillerBank("new", cache_dir=tmp_path, fallback_voice="old")
+    assert new.audio[line] == pcm                      # plays the old take meanwhile
+    assert line in new.missing() and line not in new.uncovered()
+    assert new.store(line, pcm) and line not in new.missing()
+
+
+def test_gemini4_transcript_quirks():  # Dec 8 R008 call with the gemini-4-live voice
+    from agent.voice_server import is_looping, tts_fidelity
+    line = "ऑर्डर पाठवायला थोडा वेळ लागतोय, एक क्षण."
+    assert tts_fidelity(line, f"<<{line}>>") == 1.0                       # wrapper echoed: still the line
+    assert tts_fidelity(line, f"<speaker:Priya/>{line}") == 1.0          # speaker tag: not spoken
+    assert tts_fidelity(line, "<speaker_text>पूर्णपणे वेगळं वाक्य") < 0.5   # a real deviation still counts
+    assert not is_looping(20, 0, 5.0, 0.0)          # no transcript at all (~20% of lines): not a loop
+    assert is_looping(20, 2, 5.0, 0.5)              # transcript stuck at 2 words while audio runs: loop
+
+
+def test_english_question_in_devanagari():
+    from agent.language import is_english
+    assert is_english("व्हॉट इस डू यू हॅव")
+    assert not is_english("इस बार 10 पीस भेजो")
+
+
+def test_reply_language_drift_detection():  # R008 Dec 9: Hindi reply in a Marathi call
+    from agent.language import reply_language_problem as wrong
+    assert wrong("माफ करा, पाटील जनरल Store जी. पिछ्ली बार आपने Saffola Gold 1 litre के 8 piece लिए थे, इस "
+                 "बार भी उतने भेज दूँ?", "Marathi") == "Hindi"
+    assert wrong("मागील वेळी आपण Saffola Gold 1 litre चे 8 पीस घेतले होते, या वेळी सुद्धा ते पाठवून देऊ का?",
+                 "Marathi") is None
+    assert wrong("Got it, 10 pieces of Parachute Hair Cream added.", "English") is None
+    assert wrong("आमच्याकडे Parachute Coconut Oil आणि Saffola Gold आहे, तुम्हाला हवे आहे का?", "English")
+    assert wrong("ગયા વખતે તમે Saffola Gold ના 8 પીસ લીધા હતા", "Gujarati") is None
+    assert wrong("पिछली बार आपने 8 पीस लिए थे, फिर से भेज दूँ?", "Gujarati")

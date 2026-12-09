@@ -309,7 +309,8 @@ def test_stage_flow_greet_to_confirmed(con):
     recs = t.verify_identity(True)["recommendations"]["recommended"]
     assert t.stage() == "REPLENISH" and t.s.recommended == [x["sku_id"] for x in recs]
     sku = recs[0]["sku_id"]
-    t.s.agent_said += f"Pichhli baar {recs[0]['product']} {recs[0]['pack_size']} liye the, utne bhej doon?\n"
+    t.s.agent_said += (f"Pichhli baar {recs[0]['product']} {recs[0]['pack_size']} ke {recs[0]['offer_units']} "
+                       f"piece liye the, utne bhej doon?\n")
     assert t.set_item_quantity(sku, recs[0]["offer_units"], confirmed_unusual=True)["ok"]
     assert t.stage() == "REPLENISH"                     # cross-sell not offered yet
     cand = t._cross_sell_candidate()
@@ -317,6 +318,7 @@ def test_stage_flow_greet_to_confirmed(con):
     assert t.stage() == "CROSS_SELL"
     assert t.mark_cross_sell_offered(False)["ok"]
     assert t.get_order_summary()["ok"] and t.stage() == "READ_BACK"
+    t.heard("ek hi kar do")
     assert t.set_item_quantity(sku, 1)["ok"]
     assert t.stage() == "CROSS_SELL"                    # changed after read-back: summary stale
     assert t.confirm_order(True)["error"] == "summary_stale"
@@ -550,3 +552,95 @@ def test_unusual_quantity_needs_a_real_yes(con):  # Dec 8 replay: "nahi aur kuch
         t.s.agent_said += "\n" + ask
         t.heard(said)
         assert t.set_item_quantity("P006", 50, confirmed_unusual=True)["error"] == "exceeds_stock"  # past the gate
+
+
+def test_suggest_products_gives_real_evidence(con):  # R008 Dec 8: agent claimed "great demand" with no data
+    t = tools_for(con, "R008")
+    bought = {h["SKU_ID"] for h in t._q("SELECT SKU_ID FROM purchase_history WHERE Retailer_ID='R008'")}
+    r = t.suggest_products(3)
+    assert r["ok"] and len(r["suggestions"]) == 3
+    names = [s["product"] for s in r["suggestions"]]
+    assert len(set(names)) == 3                                  # one pack per product
+    for s in r["suggestions"]:
+        assert s["sku_id"] not in bought and s["available_units"] > 0
+        assert "kiranas we supply stock it" in s["evidence"]
+        assert 1 <= s["trial_units"] <= s["available_units"]
+    shops = [int(s["evidence"].split()[0]) for s in r["suggestions"]]
+    assert shops == sorted(shops, reverse=True)                  # most-stocked first
+    assert any(e["type"] == "suggestion" for e in t.s.events)
+
+
+def test_suggest_products_puts_cross_sell_first(con):
+    t = tools_for(con, "R004")
+    cand = t._cross_sell_candidate()
+    assert t.suggest_products(2)["suggestions"][0]["sku_id"] == cand["sku_id"]
+
+
+def test_suggest_products_needs_identity(con):
+    t = SalesTools(con)
+    t.start_call("R008")
+    assert t.suggest_products()["error"] == "identity_not_verified"
+
+
+def test_escalations_merge_into_one_ticket(con):  # R008 Dec 8: three tickets for one shop in one call
+    t = tools_for(con, "R008")
+    assert "merged" not in t.escalate_to_human("restock date for Saffola Gold 5 L")
+    r = t.escalate_to_human("wants to talk to the sales rep")
+    assert r["merged"] and t.s.escalation_reasons == ["restock date for Saffola Gold 5 L",
+                                                      "wants to talk to the sales rep"]
+    types_ = [e["type"] for e in t.s.events]
+    assert types_.count("escalation") == 1 and types_.count("escalation_update") == 1
+
+
+def test_identity_correction_is_not_a_yes(con):  # R008 Dec 9: "…पाटील जनरल स्टोअर आहे पटेल नाही" leaked history
+    t = SalesTools(con)
+    t.start_call("R008")
+    t.heard("आई माझ्या दुकानाचं नाव पाटील जनरल स्टोअर आहे पटेल नाही")
+    r = t.verify_identity(True)
+    assert r["error"] == "identity_unclear" and "Pune" in r["agent_instruction"]
+    assert "recommendations" not in r and not t.s.identity_verified
+    t.heard("हो बोला ना")                                   # "ना" here is not a no
+    assert t.verify_identity(True)["ok"]
+
+
+def test_quantity_must_have_been_said(con):  # R002 Dec 9: "वन डाजेन" became 12 dozen = 144
+    t = tools_for(con, "R002")
+    t.s.agent_said += "Saffola Gold 5 litre ka 1 can chahiye ya 1 litre waale 5 packet?\n"
+    t.heard("saffola gold 1 litre वन डाजेन")
+    r = t.set_item_quantity("P006", 12, "dozen")
+    assert r["error"] == "quantity_not_heard" and not t.s.cart
+    ok = lambda *a: t.set_item_quantity("P006", *a, confirmed_unusual=True)   # 12+ is unusual for R002
+    assert ok(1, "dozen")["ok"] and t.s.cart["P006"] == 12
+    assert ok(12, "piece")["ok"]                                  # one dozen said as 12 pieces: fine
+    t.heard("टेन पीस")
+    assert ok(10)["ok"]
+    from agent.language import heard_numbers
+    assert 24 in heard_numbers("ट्वेंटी फोर पीस")[0] and heard_numbers("आधा दर्जन")[1] == {6}
+    t.heard("haan theek hai")                                     # no number now: agent line + earlier words
+    assert ok(7)["error"] == "quantity_not_heard"
+
+
+def test_open_request_is_not_forgotten(con):  # R002 Dec 9: Saffola Gold 5 L lost after an interruption
+    t = tools_for(con, "R002")
+    t.heard("5 litre ka saffola gold oil")
+    assert t.set_item_quantity("Saffola Gold 5 litre", 5, "litre")["error"] == "ambiguous_pack"
+    assert any("Saffola Gold" in p for p in t._pending())
+    assert any("Saffola Gold" in p for p in t.escalate_to_human("abusive language")["call_state"]["pending"])
+    t.s.agent_said += "Saffola Active 1 litre ke 2 piece le lein?\n"
+    t.heard("no i want 5 piece saffola active")
+    assert t.set_item_quantity("P008", 5)["ok"]
+    r = t.get_order_summary()
+    assert r["error"] == "open_request_pending" and "Saffola Gold" in r["agent_instruction"]
+    t.s.agent_said += "Aur Saffola Gold 5 litre ke kitne can bhejun?\n"
+    t.heard("ek can")
+    assert t.set_item_quantity("P007", 1)["ok"]
+    assert not t.s.open_requests and not any("Open request" in p for p in t._pending())
+
+
+def test_pack_size_is_not_a_count(con):  # R002 replay Dec 9: "5 एल का सफोला गोल्ड" became 5 × 5 L cans
+    t = tools_for(con, "R002")
+    t.s.agent_said += "Pichhli baar Parachute Advansed Aloe Vera 200 ml ke 9 piece liye the?\n"
+    t.heard("नो दिस टाइम आई रिक्वायर 5 एल का सफोला गोल्ड ऑयल")
+    r = t.set_item_quantity("Saffola Gold 5 litre", 5, "piece")
+    assert r["error"] == "quantity_not_heard"
+    assert t.set_item_quantity("Saffola Gold 5 litre", 5, "litre")["error"] == "ambiguous_pack"   # amount: ask

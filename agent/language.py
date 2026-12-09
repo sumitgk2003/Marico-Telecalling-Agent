@@ -24,10 +24,12 @@ EN_IN_DEVANAGARI = {
     "नथिंग", "समथिंग", "एल्स", "ऑल्सो", "ओनली", "प्लेस", "डन", "दैट्स", "इट्स", "आईएम", "आयएम", "वुड",
     "लाइक", "थैंक", "यू", "प्लीस", "गुड", "बट", "बिकॉज", "सो", "हैव", "हॅव", "डोंट", "वांटेड", "वन", "टू",
     "थ्री", "फाइव", "टेन", "ट्वेंटी", "बॉक्स", "पीसिस", "क्वांटिटी", "प्राइस", "स्टॉक",
+    # Dec 8 (R008, mr-IN): "व्हॉट इस डू यू हॅव" was answered in Marathi
+    "व्हॉट", "व्हॉट्स", "व्हाट्स", "दॅट्स", "दॅट", "देट्स", "हॅज", "अदर", "न्यू", "शो", "रेकमेंड", "सजेस्ट", "बेस्ट", "सेल", "सेलिंग",
 }
 # Words that are English in an English sentence but also everyday Hindi/Marathi ("आई" = mother/came,
 # "नो"/"ओके"/"ऑर्डर" are used in Hindi too). They count as English only next to clearer English words.
-EN_WEAK = {"आई", "आय", "नो", "ओके", "ऑर्डर", "आर्डर", "सॉरी", "पीस", "हेलो", "हॅलो", "मी", "i", "no", "ok", "okay",
+EN_WEAK = {"इस", "आई", "आय", "नो", "ओके", "ऑर्डर", "आर्डर", "सॉरी", "पीस", "हेलो", "हॅलो", "मी", "i", "no", "ok", "okay",
            "order", "sorry", "hello", "piece"}
 # Common English function words in Latin script, for when the recogniser writes English as English.
 EN_LATIN = {
@@ -135,6 +137,86 @@ def spoken_ranges(text: str) -> list[tuple[int, int]]:
     return out
 
 
+# Words _NUM_WORDS leaves out (range detection must not see "bhej do" as 2), plus English said in
+# Devanagari ("वन डाजेन" = one dozen, R002 Dec 9). Used only to check that a quantity was really said.
+_MORE_NUMS = {"ek": 1, "do": 2, "one": 1, "एक": 1, "दो": 2, "वन": 1, "टू": 2, "थ्री": 3, "फोर": 4, "फाइव": 5,
+              "फाईव": 5, "सिक्स": 6, "सेवन": 7, "एट": 8, "नाइन": 9, "टेन": 10, "इलेवन": 11, "ट्वेल्व": 12,
+              "ट्वेल्व्ह": 12, "फिफ्टीन": 15, "ट्वेंटी": 20, "थर्टी": 30, "फोर्टी": 40, "फिफ्टी": 50,
+              "sixteen": 16, "eighteen": 18, "twenty-four": 24, "sixty": 60, "hundred": 100}
+_DOZEN = {"dozen", "darjan", "darjen", "दर्जन", "डझन", "डजन", "डाजेन", "डोजन", "डझनभर", "डज़न"}
+_HALF = {"aadha", "adha", "half", "आधा", "आधे", "अर्धा", "अर्धी", "हाफ"}
+# A number right before one of these is a pack size, not a count: "5 एल का सफोला गोल्ड" = the 5 L can
+# (R002 replay Dec 9: became 5 pieces of it).
+_SIZE_UNITS = {"l", "ltr", "litre", "liter", "litres", "लीटर", "लिटर", "लिटरचे", "एल", "ml", "एमएल", "मिली",
+               "g", "gm", "gram", "grams", "ग्राम", "kg", "केजी", "किलो", "kilo"}
+
+
+def heard_numbers(text: str, with_sizes: bool = False):
+    """(counts said, piece counts implied by 'dozen'). "वन डाजेन" -> ({1}, {12}); "ट्वेंटी फोर" -> 24 too;
+    "आधा दर्जन" -> 6 pieces. Pack sizes ("5 एल", "500ml", "200 g") are not counts; with_sizes=True also
+    returns them as a third set (a quantity in litre/kg may be one)."""
+    text = re.sub(r"\[[^\]]*\]", " ", (text or "").lower())
+    toks = re.findall(r"[^\s,.!?।\-–/]+", text)
+    nums: list[int] = []
+    for t in toks:
+        n = _num(t) if _num(t) is not None else _MORE_NUMS.get(t)
+        if n is None:
+            m = re.match(r"^(\d+)", t.translate(str.maketrans("०१२३४५६७८९", "0123456789")))
+            n = int(m.group(1)) if m else None
+        nums.append(n)
+    sizes = {n for i, n in enumerate(nums) if n is not None and (
+        (i + 1 < len(toks) and toks[i + 1] in _SIZE_UNITS)
+        or re.fullmatch(r"\d+(ml|l|ltr|g|gm|kg)", toks[i]))}
+    said = {n for i, n in enumerate(nums) if n is not None and not (
+        (i + 1 < len(toks) and toks[i + 1] in _SIZE_UNITS) or re.fullmatch(r"\d+(ml|l|ltr|g|gm|kg)", toks[i]))}
+    for i in range(len(nums) - 1):
+        a, b = nums[i], nums[i + 1]
+        if a and b and a % 10 == 0 and 20 <= a <= 90 and 1 <= b <= 9:      # twenty four
+            said.add(a + b)
+        if a and toks[i + 1] in _HUNDREDS:
+            said.add(a * 100)
+    dozens: set[int] = set()
+    if any(t in _DOZEN for t in toks):
+        dozens = {12 * n for n in said}
+        if any(t in _HALF for t in toks):
+            dozens.add(6)
+            said |= {6, 0.5}                     # "aadha darjan": 6 pieces or 0.5 dozen
+    return (said, dozens, sizes) if with_sizes else (said, dozens)
+
+
+# Hindi creeping into a Marathi reply (R008, Dec 9: "पिछ्ली बार आपने … भेज दूँ?"). Words that are Hindi-only
+# vs Marathi-only, so shared words (का, की, ऑर्डर, पीस) decide nothing.
+_HINDI_ONLY = {"है", "हैं", "था", "थे", "थी", "लिए", "आपने", "आपको", "आपका", "आपकी", "भेज", "भेजूं", "भेजूँ",
+               "दूँ", "दूं", "चाहिए", "नहीं", "में", "बार", "उतने", "पिछली", "पिछ्ली", "क्या", "और", "कितने",
+               "करूँ", "करूं", "लेंगे", "हूँ", "हूं", "रही", "रहा", "गया", "दिया"}
+_MARATHI_ONLY = {"आहे", "आहेत", "चे", "ची", "च्या", "होते", "घेतले", "पाठवून", "पाठवू", "मी", "तुम्ही", "आपण",
+                 "हवेत", "हवे", "करू", "देऊ", "नाही", "वेळी", "मागील", "मागच्या", "सुद्धा", "झाले", "केले",
+                 "बोलतेय", "तुमच्या", "तुमची", "एकूण"}
+_SCRIPTS = {"Gujarati": "\u0A80-\u0AFF", "Bengali": "\u0980-\u09FF", "Assamese": "\u0980-\u09FF",
+            "Odia": "\u0B00-\u0B7F", "Tamil": "\u0B80-\u0BFF", "Telugu": "\u0C00-\u0C7F",
+            "Kannada": "\u0C80-\u0CFF", "Malayalam": "\u0D00-\u0D7F"}
+
+
+def reply_language_problem(reply: str, language: str) -> str | None:
+    """Name of the wrong language a reply drifted into, or None. Deterministic and conservative: only
+    flags clear cases (Hindi in a Marathi call, Devanagari in a call in another script, Indian script
+    when the retailer is speaking English)."""
+    words = re.findall(r"[^\s,.!?।]+", reply or "")
+    if language == "Marathi":
+        hi = sum(w in _HINDI_ONLY for w in words)
+        mr = sum(w in _MARATHI_ONLY for w in words)
+        return "Hindi" if hi >= 2 and hi > mr else None
+    deva = len(re.findall("[\u0900-\u097F]", reply or ""))
+    if language in _SCRIPTS:
+        own = len(re.findall(f"[{_SCRIPTS[language]}]", reply or ""))
+        return "Hindi/Marathi (Devanagari)" if deva > 10 and deva > own else None
+    if language == "English":
+        indic = len(re.findall("[\u0900-\u0D7F]", reply or ""))
+        latin = len(re.findall("[A-Za-z]", reply or ""))
+        return "an Indian language" if indic > 10 and indic > latin else None
+    return None
+
+
 def fix_stt(text: str) -> str:
     """Safe repairs of known Chrome mishearings. "दहा वॉटर" (R008) was "दहा बॉटल": we sell no water, so
     water right after a number is a bottle."""
@@ -166,8 +248,8 @@ def is_clear_yes(text: str) -> bool:
 def confirms_number(text: str, n: int) -> bool:
     """Retailer's answer to "pachaas, yaani 50?": a clear yes, or the number said again. "hmm" or "nahi" is not
     (Dec 8 replay: "nahi aur kuch nahi" then "hmm" put 12 instead of the usual 3 into the cart)."""
-    toks = re.findall(r"[^\s,.!?।\-–/]+", (text or "").lower())
-    return is_clear_yes(text) or any(_num(t) == n for t in toks)
+    said, dozens = heard_numbers(text)
+    return is_clear_yes(text) or n in said or n in dozens          # "वन डाजेन" confirms 12
 
 
 def is_backchannel(text: str) -> bool:

@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .data import ROOT, connect
-from .language import confirms_number, is_clear_yes, spoken_ranges
+from .language import confirms_number, heard_numbers, is_clear_yes, spoken_ranges
 from .matching import match_products
 
 ORDERS_DIR = ROOT / "orders"
@@ -61,6 +61,11 @@ def _pack_volume(pack_size: str):
             "g": ("kg", n / 1000), "kg": ("kg", n)}[u]
 
 
+# set_item_quantity errors that leave the retailer's request waiting on an answer
+OPEN_ERRORS = {"ambiguous_pack", "ambiguous_product", "unusual_quantity", "unusual_not_confirmed",
+               "box_conversion_unknown", "quantity_range", "quantity_not_heard", "exceeds_stock",
+               "unit_mismatch", "non_integer_units", "unknown_unit"}
+
 # Words that greet, fill or invite ("hello", "namaskar", "boliye", "kaun?") but do NOT confirm who the
 # person is. If a reply contains nothing else, verify_identity(True) is refused (CS15: never share
 # purchase history with an unconfirmed person). Covers the 11 languages in the data.
@@ -81,6 +86,17 @@ NON_CONFIRMING = {
     "ନମସ୍କାର", "ହେଲୋ", "କୁହନ୍ତୁ", "வணக்கம்", "ஹலோ", "சொல்லுங்க", "யாரு", "నమస్కారం", "నమస్తే", "హలో",
     "చెప్పండి", "ఎవరు", "ನಮಸ್ಕಾರ", "ಹಲೋ", "ಹೇಳಿ", "ಯಾರು", "നമസ്കാരം", "ഹലോ", "പറയൂ", "ആരാ",
 }
+
+
+# A "no" or a correction in the reply ("पाटील जनरल स्टोअर आहे, पटेल नाही", R008 Dec 9) is not a yes, even with
+# other words around it. "ना" is left out: Marathi "बोला ना" is an invitation, not a no.
+DENIES = {"nahi", "nahin", "no", "not", "wrong", "galat", "नहीं", "नही", "नाही", "नको", "गलत", "चुकीचे",
+          "चुकीचा", "चूक", "नॉट", "रॉंग", "रॉन्ग"}
+
+
+def denies_identity(text: str) -> bool:
+    text = re.sub(r"\[[^\]]*\]", " ", text or "")
+    return any(w in DENIES for w in re.split(r"[\s,.!?।॥;:\"'()-]+", text.lower()))
 
 
 def confirms_identity(text: str) -> bool:
@@ -108,6 +124,10 @@ class CallSession:
     cancelled_at_turn: int = -1                  # retailer turn in which the order was cancelled
     cancel_reason: str = ""
     escalated: bool = False                      # set by the app each turn; checked by verify_identity
+    escalation_reasons: list = field(default_factory=list)   # one ticket per call; later reasons are added to it
+    suggested: list = field(default_factory=list)            # SKUs offered via suggest_products
+    open_requests: list = field(default_factory=list)        # asked for, but a question is still open
+    open_nudged: bool = False
     cart_version: int = 0
     summary_version_read: int = -1
     cross_sell_offered: bool = False
@@ -270,6 +290,15 @@ class SalesTools:
                                          f"anything. Ask clearly, in their language, whether you are speaking "
                                          f"with someone from {shop}, and call verify_identity again after "
                                          f"they say yes."}
+        if denies_identity(self.s.last_retailer_text):
+            self._log("identity_not_confirmed", {"heard": self.s.last_retailer_text, "note": note, "why": "denial"})
+            r = self.s.retailer
+            return {"ok": False, "error": "identity_unclear",
+                    "agent_instruction": f"Not confirmed: the reply \"{self.s.last_retailer_text}\" contains a "
+                                         f"'no' or a correction. Share nothing yet. If they corrected the shop "
+                                         f"or owner name, apologise and ask once whether this is the shop in "
+                                         f"{r['City']} that orders Marico products through its distributor. "
+                                         f"Yes -> verify_identity(true); no -> verify_identity(false)."}
         self.s.identity_verified = True
         # Recommendations come back in the same call: the voice model does not reliably chain a
         # second tool call, and must never talk about history it has not been given.
@@ -324,6 +353,9 @@ class SalesTools:
         if self.s.cart and cand and not self.s.cross_sell_offered:
             out.append(f"Cross-sell not offered yet: {cand['product']} {cand['pack_size']} "
                        f"(Rs {cand['price_inr']}), offer it once by name.")
+        for o in self.s.open_requests:
+            out.append(f"Open request: the retailer asked for {o['label']} ({o['asked']}) and your question "
+                       f"({o['question']}) is not answered yet; ask again.")
         if self.s.cart and self.s.summary_version_read != self.s.cart_version:
             out.append("The order has not been read back since the last change.")
         return out
@@ -464,6 +496,69 @@ class SalesTools:
                 f"New product for this shop: offer {name} (Rs {cand['price_inr']}) once, in one sentence, as "
                 f"something new to try. Do not claim demand or margins."}
 
+    def suggest_products(self, top_n: int = 2):
+        """Retailer asks "what else sells?" (R008 Dec 8: the agent, with no data, claimed Saffola Honey "is in
+        great demand"). Products they have never bought, in stock at their distributor, ranked by how many
+        similar shops (same outlet type) we supply buy them and how much. The evidence sentence is computed
+        here, so every claim the agent makes is a real number."""
+        err = self._need_retailer()
+        if err:
+            return err
+        r = self.s.retailer
+        bought = {h["SKU_ID"] for h in self._q("SELECT SKU_ID FROM purchase_history WHERE Retailer_ID=?",
+                                                (r["Retailer_ID"],))}
+        peers = self._q("SELECT Retailer_ID FROM retailers WHERE Outlet_Type=? AND Retailer_ID!=?",
+                        (r["Outlet_Type"], r["Retailer_ID"]))
+        kind = r["Outlet_Type"].lower()
+        if len(peers) < 10:
+            peers, kind = self._q("SELECT Retailer_ID FROM retailers WHERE Retailer_ID!=?",
+                                  (r["Retailer_ID"],)), "shop"
+        ids = [p["Retailer_ID"] for p in peers]
+        rows = self._q(f"""SELECT SKU_ID, COUNT(DISTINCT Retailer_ID) AS shops,
+                           AVG(Average_Monthly_Quantity_Units) AS monthly
+                           FROM purchase_history WHERE Retailer_ID IN ({",".join("?" * len(ids))})
+                           GROUP BY SKU_ID""", tuple(ids))
+        cand = self._cross_sell_candidate() if not self.s.cross_sell_offered else None
+        known = {self._product(x)["Product_Name"] for x in bought | set(self.s.cart)}
+        out, names = [], set()
+        # products they have never bought in any pack first; a new pack of a known product only after
+        for row in sorted(rows, key=lambda x: (self._product(x["SKU_ID"])["Product_Name"] in known,
+                                               -x["shops"], -x["monthly"])):
+            sku = row["SKU_ID"]
+            name = self._product(sku)["Product_Name"]
+            if sku in bought or sku in self.s.cart or name in names:      # one pack per product
+                continue
+            avail = self._stock(sku)["Available_Stock_Units"]
+            if avail <= 0:
+                continue
+            p = self._product(sku)
+            monthly = round(row["monthly"])
+            trial = min(avail, max(p["MOQ_Units"], round(monthly / 2)))     # half a month of a peer's sales
+            plural = kind if kind.endswith("s") else kind + "s"
+            names.add(name)
+            out.append({"sku_id": sku, "product": p["Product_Name"], "pack_size": p["Pack_Size"],
+                        "new_product_for_shop": name not in known,
+                        "price_inr": p["Distributor_Billing_Price_INR"], "mrp_inr": p["MRP_INR"],
+                        "margin_inr": p["MRP_INR"] - p["Distributor_Billing_Price_INR"],
+                        "available_units": avail, "trial_units": trial,
+                        "is_cross_sell": bool(cand and cand["sku_id"] == sku),
+                        "evidence": f"{row['shops']} of the {len(ids)} {plural} we supply stock it, selling "
+                                    f"about {monthly} a month each"})
+        out.sort(key=lambda x: not x["is_cross_sell"])        # the planned cross-sell first, if it qualifies
+        out = out[:max(1, min(top_n, 3))]
+        self.s.suggested += [o["sku_id"] for o in out if o["sku_id"] not in self.s.suggested]
+        self._log("suggestion", {"skus": [o["sku_id"] for o in out]})
+        if not out:
+            return {"ok": True, "suggestions": [],
+                    "agent_instruction": "Nothing new is in stock for them right now; say so in one sentence "
+                                         "and go back to the order."}
+        return {"ok": True, "suggestions": out,
+                "agent_instruction": "Offer one or two of these, one short sentence each: name + pack, price, "
+                                     "and the evidence exactly as given (you may mention margin_inr = MRP minus "
+                                     "their price). Suggest trial_units as a first order. Never claim demand, "
+                                     "popularity or margins beyond these numbers. If the first is the "
+                                     "is_cross_sell item, call mark_cross_sell_offered after they answer."}
+
     def mark_cross_sell_offered(self, accepted: bool):
         """One cross-sell per call, and only the candidate from get_recommendations."""
         if not self.s.retailer or not self._cross_sell_candidate() and not self.s.cross_sell_offered:
@@ -556,7 +651,30 @@ class SalesTools:
 
     def set_item_quantity(self, product: str, quantity: float, unit: str = "piece",
                           confirmed_unusual: bool = False):
-        """Set (not add) the quantity for a product (sku_id or spoken name). quantity=0 removes it."""
+        """Set (not add) the quantity for a product (sku_id or spoken name). quantity=0 removes it.
+        A request that ends in a question (which pack? how many pieces? really 50?) stays open until the
+        product is set or removed (R002 Dec 9: Saffola Gold 5 L was forgotten after an interruption)."""
+        r = self._set_item_quantity(product, quantity, unit, confirmed_unusual)
+        if r.get("ok"):
+            sku = r.get("removed") or (r.get("line") or {}).get("sku_id") or (self._product(product) or {}).get("SKU_ID")
+            self.s.open_requests = [o for o in self.s.open_requests if sku not in o["skus"]]
+        elif r.get("error") in OPEN_ERRORS and self.s.retailer and self.s.identity_verified:
+            p, _ = self._resolve_product(product)
+            if p:
+                skus = [x["SKU_ID"] for x in self._q("SELECT SKU_ID FROM products WHERE Product_Name=?",
+                                                     (p["Product_Name"],))]
+                label = p["Product_Name"]
+            else:
+                skus = [m["sku_id"] for m in r.get("matches", [])]
+                label = str(product)
+            if skus:
+                self.s.open_requests = [o for o in self.s.open_requests if o["label"] != label]
+                self.s.open_requests.append({"label": label, "skus": skus, "asked": f"{quantity:g} {unit}",
+                                             "question": r["error"]})
+        return r
+
+    def _set_item_quantity(self, product: str, quantity: float, unit: str = "piece",
+                           confirmed_unusual: bool = False):
         err = self._need_retailer()
         if err:
             return err
@@ -586,6 +704,28 @@ class SalesTools:
                                              f"contain two numbers, {a} and {b}: either a range, or speech "
                                              f"recognition heard 'piece/पीस' as '{b}'. Ask which one, saying both "
                                              f"numbers (e.g. '{a} piece ki {b}?'), then set the number they say."}
+        if self.s.retailer_said and quantity:
+            window = self.s.retailer_said[-2:] + [l for l in self.s.agent_said.strip().split("\n") if l][-2:]
+            said, dozens, sizes = set(), set(), set()
+            for line in window:
+                a, b, c = heard_numbers(line, with_sizes=True)
+                said, dozens, sizes = said | a, dozens | b, sizes | c
+            unit_kind = UNIT_ALIASES.get(unit.strip().lower())
+            allowed = said if unit_kind == "dozen" else said | dozens
+            if unit_kind in ("litre", "kg"):
+                allowed = allowed | sizes                     # "10 litre Saffola Gold": the amount itself
+            said = said | sizes
+            # R002 Dec 9: "वन डाजेन" (one dozen) became quantity=12 unit=dozen = 144. Only judged when some
+            # number was recognised (number words of every language are not listed).
+            if said and quantity not in allowed:
+                self._log("quantity_check", {"sku_id": sku, "quantity": quantity, "unit": unit,
+                                             "heard": self.s.last_retailer_text})
+                return {"ok": False, "error": "quantity_not_heard", "numbers_heard": sorted(said),
+                        "agent_instruction": f"Nothing was added. Nobody said {quantity:g} {unit} (the retailer "
+                                             f"said: \"{self.s.last_retailer_text}\"). Use the number exactly as "
+                                             f"said with its own unit (e.g. 'one dozen' = quantity 1, unit dozen; "
+                                             f"'12 piece' = quantity 12, unit piece). If unsure, ask how many "
+                                             f"pieces."}
         u = UNIT_ALIASES.get(unit.strip().lower())
         if u is None:
             return {"ok": False, "error": "unknown_unit",
@@ -685,6 +825,14 @@ class SalesTools:
         c = self.view_cart()
         if not c["lines"]:
             return {"ok": False, "error": "empty_cart"}
+        if self.s.open_requests and not self.s.open_nudged:
+            self.s.open_nudged = True
+            o = self.s.open_requests[0]
+            return {"ok": False, "error": "open_request_pending",
+                    "agent_instruction": f"Before the read-back: the retailer asked for {o['label']} "
+                                         f"({o['asked']}) and that was never settled ({o['question']}). Ask once, "
+                                         f"briefly, whether they still want it and how many. If they don't, "
+                                         f"call get_order_summary again."}
         missed = [self._product(s) for s in self.s.recommended
                   if s not in self.s.cart and not self._agent_mentioned(self._product(s)["Product_Name"])]
         if missed and not self.s.recs_nudged:
@@ -794,8 +942,16 @@ class SalesTools:
     def escalate_to_human(self, reason: str):
         """Hand a question or problem to a human sales rep. The call itself carries on: an open question
         (delivery date, restock, scheme) is no reason to drop today's order."""
-        self._log("escalation", {"reason": reason, "route_to": "human_sales_rep"})
         self.s.escalated = True
+        if self.s.escalation_reasons:
+            # R008 Dec 8: three escalations in one call = three tickets for one shop. One rep, one call back.
+            self.s.escalation_reasons.append(reason)
+            self._log("escalation_update", {"reason": reason, "all_reasons": self.s.escalation_reasons})
+            return {"ok": True, "merged": True, "call_state": self._state_brief(),
+                    "agent_instruction": "Added to the same follow-up the sales rep already has. Say in a few "
+                                         "words that the rep will cover this too, then CONTINUE the call."}
+        self.s.escalation_reasons.append(reason)
+        self._log("escalation", {"reason": reason, "route_to": "human_sales_rep"})
         return {"ok": True, "call_state": self._state_brief(), "agent_instruction": "Tell the retailer, in one sentence, that a sales representative "
                                                  "will call them back about this. Then CONTINUE the call: go back "
                                                  "to the open question or today's order (e.g. the items still "
@@ -880,4 +1036,5 @@ class SalesTools:
 LLM_TOOLS = ["verify_identity", "get_recommendations", "search_products", "set_item_quantity",
              "view_cart", "get_order_summary", "confirm_order", "mark_cross_sell_offered",
              "schedule_callback", "log_complaint", "escalate_to_human", "request_discount",
-             "set_do_not_call", "log_market_insight", "cancel_order", "get_call_state", "end_call"]
+             "set_do_not_call", "log_market_insight", "cancel_order", "get_call_state", "suggest_products",
+             "end_call"]

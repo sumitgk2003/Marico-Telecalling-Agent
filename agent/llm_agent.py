@@ -21,7 +21,7 @@ from google.genai import errors, types
 
 from .data import ROOT
 from .prompts import CALL_CONNECTED, build_system_prompt
-from .language import is_english, is_indic, fix_stt
+from .language import is_english, is_indic, fix_stt, reply_language_problem
 from .tools import LLM_TOOLS, SalesTools
 
 load_dotenv(ROOT / ".env")
@@ -97,7 +97,10 @@ TOOL_DECLARATIONS = [
          "order_reference": {"type": "string", "description": "Order or invoice reference if given."}},
          ["description"])},
     {"name": "escalate_to_human",
-     "description": "Hand the retailer to a human sales rep (asked for a person, angry, or speech unclear twice).",
+     "description": "Hand a question about Marico business (order, delivery, restock, scheme, payment) to a "
+                    "human sales rep, or when the retailer asks for a person, is angry, or speech is unclear "
+                    "twice. Never for off-topic questions (general knowledge, technology, personal): answer "
+                    "those yourself in one polite sentence and return to the order.",
      "parameters": _obj({"reason": {"type": "string"}}, ["reason"])},
     {"name": "request_discount",
      "description": "Record a discount or scheme request. You can never approve discounts.",
@@ -118,6 +121,11 @@ TOOL_DECLARATIONS = [
      "description": "Where the call stands: stage, cart, cross-sell status and open items. Call it after a "
                     "complaint, an escalation or a language switch, before you continue.",
      "parameters": _obj({})},
+    {"name": "suggest_products",
+     "description": "The retailer asks what else to stock / what sells well / for new products. Returns "
+                    "products they have never bought, in stock, ranked by what similar shops buy, with the "
+                    "exact evidence to quote and a trial quantity.",
+     "parameters": _obj({"top_n": {"type": "integer"}})},
     {"name": "end_call",
      "description": "Close the call. Always call this once the conversation is over.",
      "parameters": _obj({"outcome": {"type": "string", "enum": [
@@ -286,6 +294,15 @@ def claim_problem(reply: str, before: dict, s) -> str | None:
     return None
 
 
+def thinking_for(model: str) -> types.ThinkingConfig | None:
+    """gemini-3.x flash (not lite) thinks by default (+1-2 s a request); a sales turn needs no deliberation.
+    GEMINI_THINKING overrides (minimal/low/medium/high). Lite models: left as they are."""
+    level = os.environ.get("GEMINI_THINKING", "minimal")
+    if model.startswith("gemini-3") and "lite" not in model and level:
+        return types.ThinkingConfig(thinking_level=level)
+    return None
+
+
 class SalesAgent:
     """One phone call: conversation history + the SalesTools session. History is kept here (not in an SDK
     chat object) so a request can be safely re-sent or hedged."""
@@ -305,6 +322,7 @@ class SalesAgent:
             tools=[types.Tool(function_declarations=function_declarations())],
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             temperature=0.4,
+            thinking_config=thinking_for(model),
         )
         self.history: list[types.Content] = []
         self.ended = False
@@ -390,7 +408,7 @@ class SalesAgent:
                                          f"they spoke Hindi.)"))
         s = self.tools.s
         before = {"cart_version": s.cart_version, "cancelled": sum(e["type"] == "order_cancelled" for e in s.events)}
-        last_error, corrected = None, False
+        last_error, corrected, relanguaged = None, False, False
         resp = self._generate(types.Content(role="user", parts=parts))
         for _ in range(MAX_TOOL_ROUNDS):
             calls = resp.function_calls or []
@@ -406,6 +424,19 @@ class SalesAgent:
                             f"in this turn" + (f" (last tool error: {last_error})" if last_error else "") +
                             ". That reply was NOT spoken. Do not claim it. Follow the last tool instruction, or "
                             "ask the retailer, and write the reply again.)")
+                    resp = self._generate(types.Content(role="user", parts=[types.Part(text=note)]))
+                    continue
+                wrong = reply_language_problem(reply, self.current_language)
+                if wrong and not relanguaged:
+                    # R008 Dec 9: a Marathi call got "पिछ्ली बार आपने … भेज दूँ?" (Hindi). Rewritten once.
+                    relanguaged = True
+                    self.tools._log("language_drift", {"reply": reply, "wrote": wrong,
+                                                       "call_language": self.current_language})
+                    note = (f"(System check, not from the retailer: that reply is in {wrong}, but this "
+                            f"conversation is in {self.current_language}. It was NOT spoken. Write the same "
+                            f"reply again in {self.current_language}"
+                            + (", in Devanagari, Marathi words (आहे, होते, पाठवू), no Hindi."
+                               if self.current_language == "Marathi" else ".") + ")")
                     resp = self._generate(types.Content(role="user", parts=[types.Part(text=note)]))
                     continue
                 s.agent_said += reply + "\n"

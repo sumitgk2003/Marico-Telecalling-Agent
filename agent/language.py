@@ -25,6 +25,11 @@ EN_IN_DEVANAGARI = {
     "लाइक", "थैंक", "यू", "प्लीस", "गुड", "बट", "बिकॉज", "सो", "हैव", "हॅव", "डोंट", "वांटेड", "वन", "टू",
     "थ्री", "फाइव", "टेन", "ट्वेंटी", "बॉक्स", "पीसिस", "क्वांटिटी", "प्राइस", "स्टॉक",
     # Dec 8 (R008, mr-IN): "व्हॉट इस डू यू हॅव" was answered in Marathi
+    # ...and in Tamil / Telugu / Kannada / Malayalam / Gujarati / Bengali script (R010 Dec 9)
+    "ஸ்பீக்", "இன்", "இங்கிலீஷ்", "இங்கிலிஷ்", "எஸ்", "யெஸ்", "வாட்", "வாஸ்து", "சேம்", "கொஸ்டின்",
+    "கொஸ்டீன்", "வான்ட்", "வாண்ட்", "ப்ளீஸ்", "டோன்ட்", "திஸ்", "தட்", "ஐ", "யூ", "ஹவ்", "டென்", "ஃபைவ்",
+    "స్పీక్", "ఇంగ్లీష్", "ఇంగ్లిష్", "ఎస్", "యస్", "ಸ್ಪೀಕ್", "ಇಂಗ್ಲಿಷ್", "ಎಸ್", "സ്പീക്ക്", "ഇംഗ്ലീഷ്",
+    "യെസ്", "સ્પીક", "ઇંગ્લિશ", "યસ", "স্পিক", "ইংলিশ", "ইয়েস",
     "व्हॉट", "व्हॉट्स", "व्हाट्स", "दॅट्स", "दॅट", "देट्स", "हॅज", "अदर", "न्यू", "शो", "रेकमेंड", "सजेस्ट", "बेस्ट", "सेल", "सेलिंग",
 }
 # Words that are English in an English sentence but also everyday Hindi/Marathi ("आई" = mother/came,
@@ -192,6 +197,10 @@ _HINDI_ONLY = {"है", "हैं", "था", "थे", "थी", "लिए",
 _MARATHI_ONLY = {"आहे", "आहेत", "चे", "ची", "च्या", "होते", "घेतले", "पाठवून", "पाठवू", "मी", "तुम्ही", "आपण",
                  "हवेत", "हवे", "करू", "देऊ", "नाही", "वेळी", "मागील", "मागच्या", "सुद्धा", "झाले", "केले",
                  "बोलतेय", "तुमच्या", "तुमची", "एकूण"}
+# Hinglish words that never appear in a Tamil/Telugu/... reply (product names are English, not these)
+_HINGLISH_REPLY = {"pichhli", "pichli", "baar", "liye", "the", "thi", "bhej", "bhejun", "doon", "dun", "hai",
+                   "hain", "kya", "aap", "aapne", "aapka", "aapko", "ji", "karoon", "karun", "kar", "dijiye",
+                   "chahiye", "nahi", "aur", "bhi", "mein", "ke", "ka", "ki"}
 _SCRIPTS = {"Gujarati": "\u0A80-\u0AFF", "Bengali": "\u0980-\u09FF", "Assamese": "\u0980-\u09FF",
             "Odia": "\u0B00-\u0B7F", "Tamil": "\u0B80-\u0BFF", "Telugu": "\u0C00-\u0C7F",
             "Kannada": "\u0C80-\u0CFF", "Malayalam": "\u0D00-\u0D7F"}
@@ -202,6 +211,13 @@ def reply_language_problem(reply: str, language: str) -> str | None:
     flags clear cases (Hindi in a Marathi call, Devanagari in a call in another script, Indian script
     when the retailer is speaking English)."""
     words = re.findall(r"[^\s,.!?।]+", reply or "")
+    # R010 Dec 9: "டிஸ்ட்ரி뷰ட்டருக்கு" — a Korean syllable inside a Tamil word (model glitch; the voice reads it)
+    if re.search("[\u1100-\u11FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]", reply or ""):
+        return "a garbled mix (Chinese/Japanese/Korean characters slipped in)"
+    hinglish = sum(w.lower() in _HINGLISH_REPLY for w in words)
+    if language not in ("Hindi", "English") and hinglish >= 3:
+        # R010 Dec 9 (Tamil): "…5 piece pichhli baar liye the, is baar bhi 5 piece bhej doon?"
+        return "Hinglish (Hindi in Latin letters)"
     if language == "Marathi":
         hi = sum(w in _HINDI_ONLY for w in words)
         mr = sum(w in _MARATHI_ONLY for w in words)
@@ -233,9 +249,39 @@ YES_WORDS = {"haan", "han", "haa", "ha", "yes", "yeah", "yep", "ok", "okay", "th
              "कीजिए", "दीजिए", "कर दीजिए", "हां", "हाँ", "हा", "हो",
              "होय", "ओके", "ठीक", "कन्फर्म", "करो", "कर", "करा", "चलेगा", "बिल्कुल", "पक्का", "હા", "હં", "হ্যাঁ",
              "হয়", "ହଁ", "ஆமா", "ஆமாம்", "சரி", "అవును", "సరే", "ಹೌದು", "ಸರಿ", "അതെ", "ശരി"}
+# The other nine languages: yes, "send / put / do it", and English said in that script. R010 (Tamil, Dec 9)
+# lost two orders: "ஆ பண்ணிருங்க", "போடுங்க", "சேத்துரு சேத்துரு", "எஸ் எஸ்" were all refused as unclear.
+YES_WORDS |= {
+    # Tamil
+    "ஆ", "ஆம்", "ஆமாங்க", "சரிங்க", "ஓகே", "ஓக்கே", "ஓகேங்க", "எஸ்", "யெஸ்", "கன்ஃபார்ம்", "கன்பார்ம்",
+    "கன்ஃபர்ம்", "போடுங்க", "போட்டுருங்க", "போட்டுடுங்க", "போட்டுடலாம்", "போடலாம்", "போடு", "பண்ணுங்க",
+    "பண்ணிருங்க", "பண்ணிடுங்க", "பண்ணிடலாம்", "பண்ணலாம்", "அனுப்புங்க", "அனுப்பிடுங்க", "அனுப்பலாம்",
+    "சேருங்க", "சேர்த்துடுங்க", "சேர்த்துக்கலாம்", "சேர்த்துருங்க", "சேத்துரு", "சேத்துருங்க", "சேர்த்துடு",
+    "தாராளமா", "கண்டிப்பா", "நிச்சயமா", "ப்ளேஸ்",
+    # Telugu
+    "ఔను", "సరేనండి", "ఓకే", "ఎస్", "యస్", "కన్ఫర్మ్", "చేయండి", "చెయ్యండి", "పంపండి", "పంపించండి", "వేయండి",
+    "వెయ్యండి", "పెట్టండి", "తప్పకుండా", "అలాగే",
+    # Kannada
+    "ಓಕೆ", "ಎಸ್", "ಕನ್ಫರ್ಮ್", "ಮಾಡಿ", "ಕಳುಹಿಸಿ", "ಕಳಿಸಿ", "ಹಾಕಿ", "ಆಯ್ತು", "ಖಂಡಿತ",
+    # Malayalam
+    "ഓക്കെ", "ഓകെ", "യെസ്", "എസ്", "കൺഫേം", "ചെയ്യൂ", "ചെയ്തോളൂ", "അയക്കൂ", "അയച്ചോളൂ", "ഇട്ടോളൂ",
+    "ആയിക്കോട്ടെ", "തീർച്ചയായും",
+    # Gujarati
+    "હાં", "બરાબર", "ઓકે", "યસ", "કન્ફર્મ", "મોકલો", "મોકલી", "કરો", "નાખો", "ચોક્કસ", "ભલે",
+    # Bengali / Assamese
+    "হ্যা", "হাঁ", "ঠিক", "ওকে", "ইয়েস", "কনফার্ম", "পাঠান", "পাঠিয়ে", "করুন", "নিশ্চয়ই", "হয়", "বাৰু",
+    "পঠিয়াই", "কৰক", "দিয়ক", "নিশ্চয়",
+    # Odia
+    "ହଉ", "ଠିକ", "ଓକେ", "ଯେସ", "କନଫର୍ମ", "ପଠାନ୍ତୁ", "ପଠାଇ", "କରନ୍ତୁ", "ଦିଅନ୍ତୁ", "ନିଶ୍ଚୟ",
+}
 BACKCHANNEL_ONLY = {"hmm", "hm", "mm", "mmm", "hmmm", "achha", "accha", "acha", "aha", "uh", "huh", "हम्म",
                     "हम", "अच्छा", "हूं", "हुं", "उम्म"}
-NO_WORDS = {"nahi", "nahin", "no", "mat", "ruko", "wait", "नहीं", "नही", "नाही", "नको", "ना", "ruk"}
+NO_WORDS = {"nahi", "nahin", "no", "mat", "ruko", "wait", "नहीं", "नही", "नाही", "नको", "ना", "ruk",
+            # Tamil ("வேணா" left out: "வேணா போட்டுருங்க" = "put some if you like"), Telugu, Kannada,
+            # Malayalam, Gujarati, Bengali/Assamese, Odia
+            "வேண்டாம்", "வேணாம்", "இல்லை", "இல்ல", "வேண்டா", "பண்ணாதீங்க", "போடாதீங்க", "கேன்சல்", "நோ",
+            "వద్దు", "లేదు", "వద్దండి", "కాదు", "ಬೇಡ", "ಇಲ್ಲ", "ಬೇಡಾ", "വേണ്ട", "ഇല്ല", "വേണ്ടാ", "ના", "નહીં",
+            "નથી", "નહિ", "না", "নাহ", "নালাগে", "নহয়", "নাই", "ନା", "ନାହିଁ"}
 
 
 def is_clear_yes(text: str) -> bool:

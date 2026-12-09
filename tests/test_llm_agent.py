@@ -330,3 +330,13 @@ def test_reply_language_drift_detection():  # R008 Dec 9: Hindi reply in a Marat
     assert wrong("आमच्याकडे Parachute Coconut Oil आणि Saffola Gold आहे, तुम्हाला हवे आहे का?", "English")
     assert wrong("ગયા વખતે તમે Saffola Gold ના 8 પીસ લીધા હતા", "Gujarati") is None
     assert wrong("पिछली बार आपने 8 पीस लिए थे, फिर से भेज दूँ?", "Gujarati")
+
+
+def test_reply_glitches_in_regional_calls():  # R010 replay Dec 9
+    from agent.language import reply_language_problem as wrong
+    assert wrong("பின்ன Parachute Coconut Oil 1 litre 5 piece pichhli baar liye the, is baar bhi 5 piece "
+                 "bhej doon?", "Tamil")
+    assert wrong("உங்க ஆர்டர் டிஸ்ட்ரி뷰ட்டருக்கு அனுப்பியாச்சு", "Tamil")
+    assert wrong("கடந்த முறை Saffola Oats 500 g 2 piece எடுத்திருந்தீங்க, இந்த முறையும் சேர்க்கலாமா?",
+                 "Tamil") is None
+    assert wrong("Pichhli baar aapne 9 piece liye the, is baar bhi bhej doon?", "Hindi") is None

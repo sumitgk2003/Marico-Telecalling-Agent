@@ -644,3 +644,41 @@ def test_pack_size_is_not_a_count(con):  # R002 replay Dec 9: "5 एल का �
     r = t.set_item_quantity("Saffola Gold 5 litre", 5, "piece")
     assert r["error"] == "quantity_not_heard"
     assert t.set_item_quantity("Saffola Gold 5 litre", 5, "litre")["error"] == "ambiguous_pack"   # amount: ask
+
+
+@pytest.mark.parametrize("said", ["ஆ பண்ணிருங்க", "பண்ணிடலாம்", "கன்பார்ம் பண்ணிடலாம்", "எஸ் எஸ்"])
+def test_tamil_yes_confirms_order(con, said):  # R010 Dec 9: six Tamil yeses refused, order lost
+    t = tools_for(con, "R010")
+    t.heard("saffola oats 500 g 2 piece")
+    t.s.agent_said += "Saffola Oats 500 g 2 piece சேர்த்துக்கலாமா?\n"
+    assert t.set_item_quantity("P009", 2)["ok"]
+    t.s.cross_sell_nudged = True
+    assert t.get_order_summary()["ok"]
+    t.heard(said)
+    assert t.confirm_order(True)["ok"], said
+
+
+def test_tamil_unusual_quantity_and_bare_number(con):  # R010 Dec 9: "போடுங்க", "30", "ஆ" all refused
+    t = tools_for(con, "R010")
+    t.s.agent_said += "Parachute Coconut Oil 1 litre கடந்த முறை 5 piece, இந்த முறையும் 5 piece போட்டுடலாமா?\n"
+    t.heard("30 பீஸ்")
+    assert t.set_item_quantity("P003", 30)["error"] == "unusual_quantity"
+    t.s.agent_said += "முன்னாடி 5 piece தான், இப்போ 30 piece. சரியா 30 piece சேர்த்துடலாமா?\n"
+    t.s.agent_said += "30 piece போட்டுடலாமா இல்ல வழக்கம் போல 5 piece?\n"       # product no longer named
+    t.heard("30")
+    r = t.set_item_quantity("P003", 30, confirmed_unusual=True)
+    assert r.get("error") != "product_not_discussed"                     # same product, still being settled
+    t.heard("போடுங்க")
+    assert t.set_item_quantity("P003", 30, confirmed_unusual=True).get("error") not in (
+        "unusual_not_confirmed", "product_not_discussed")
+
+
+def test_every_language_has_yes_and_no_words():
+    from agent.language import is_clear_yes
+    yes = {"Hindi": "हां भेज दो", "Marathi": "हो पाठवा", "Tamil": "சரி போடுங்க", "Telugu": "సరే పంపండి",
+           "Kannada": "ಹೌದು ಕಳುಹಿಸಿ", "Malayalam": "ശരി അയക്കൂ", "Gujarati": "હા મોકલો", "Bengali": "হ্যাঁ পাঠান",
+           "Assamese": "হয় পঠিয়াই দিয়ক", "Odia": "ହଁ ପଠାନ୍ତୁ", "English": "yes confirm"}
+    no = {"Tamil": "வேண்டாம்", "Telugu": "వద్దు", "Kannada": "ಬೇಡ", "Malayalam": "വേണ്ട", "Gujarati": "ના",
+          "Bengali": "না", "Odia": "ନା", "Hindi": "नहीं", "Marathi": "नको"}
+    assert all(is_clear_yes(v) for v in yes.values()), [k for k, v in yes.items() if not is_clear_yes(v)]
+    assert not any(is_clear_yes(v) for v in no.values())

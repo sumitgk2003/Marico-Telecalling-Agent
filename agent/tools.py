@@ -434,6 +434,10 @@ class SalesTools:
         Saffola Active 1 L, retailer said "नहीं 5 लीटर के दो पीस", agent silently ordered Saffola Gold 5 L."""
         if sku in self.s.cart:
             return True
+        if any(sku in o["skus"] for o in self.s.open_requests):
+            # still settling this product's quantity (R010 Dec 9: "30" after "30 piece சேர்த்துடவா?" was refused
+            # because the product had been named 3 lines earlier)
+            return True
         p = self._product(sku)
         lines = self.s.retailer_said[-2:] + [l for l in self.s.agent_said.strip().split("\n") if l][-2:]
         words = set(re.findall(r"[a-z0-9]+", p["Product_Name"].lower()))
@@ -494,7 +498,9 @@ class SalesTools:
                                                                                  "recently.")}
         return {"kind": "cross_sell", "how_to_offer":
                 f"New product for this shop: offer {name} (Rs {cand['price_inr']}) once, in one sentence, as "
-                f"something new to try. Do not claim demand or margins."}
+                f"something their shop has not stocked yet. It is NOT a new launch: never say it 'just came' "
+                f"or is 'newly arrived'. Suggest a few pieces (never 'a box': we have no box sizes). Do not "
+                f"claim demand or margins."}
 
     def suggest_products(self, top_n: int = 2):
         """Retailer asks "what else sells?" (R008 Dec 8: the agent, with no data, claimed Saffola Honey "is in
